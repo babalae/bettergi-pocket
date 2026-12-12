@@ -138,8 +138,11 @@ class AvatarPickerPage(c: Context, private val slot: CandidateSlot, private val 
     private fun replace(names: List<String>, message: String) { input.finish(); backup = repo.get(); selection.replace(names); save(); showNotice(message, true) }
     private fun undo() {
         val before = backup ?: return
-        // 同时恢复互斥组，撤销恢复默认时移出的角色也能回来。
-        repo.update { before }; selection.replace(slot.names(before, repo)); backup = null; handler.removeCallbacks(hideUndo)
+        // 只恢复本页负责的候选字段：撤销窗口期内用户可能改了别的设置（包括触控模式），
+        // 整体回写快照会把那些改动静默吃掉。
+        repo.update { slot.restore(it, before) }
+        selection.replace(slot.names(repo.get(), repo))
+        backup = null; handler.removeCallbacks(hideUndo)
         notice.visibility = GONE; undo.visibility = GONE; render()
     }
     private fun showNotice(message: String, canUndo: Boolean) {

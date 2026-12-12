@@ -23,7 +23,11 @@ object AutoClickSetup {
             TouchMode.Shizuku -> {
                 // 已连接到 Shizuku 服务但没授权时直接弹授权框；否则打开 Shizuku 应用（未安装时去下载页）。
                 if (ShizukuInputManager.state(context) == ShizukuInputManager.State.NO_PERMISSION) {
-                    ShizukuInputManager.requestPermission(ShizukuInputManager.PERMISSION_REQUEST_CODE)
+                    // state() 和 requestPermission() 之间 binder 可能刚好断开，请求失败就退回打开 Shizuku，
+                    // 否则用户只看到 toast、授权框和配置页都没出现，等于死路。
+                    if (!ShizukuInputManager.requestPermission(ShizukuInputManager.PERMISSION_REQUEST_CODE)) {
+                        ShizukuInputManager.openShizuku(context)
+                    }
                 } else {
                     ShizukuInputManager.openShizuku(context)
                 }

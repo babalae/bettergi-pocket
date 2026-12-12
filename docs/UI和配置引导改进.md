@@ -47,6 +47,7 @@
 3. 点「重启游戏助手」→ `AssistantRestart.restart`：先 `stopService` 并**轮询等旧实例销毁**（最多 3s，再留 200ms 余量），然后重新 `startForegroundService(ACTION_START)`；新实例重新读模式、重建触摸客户端与悬浮窗。
    - 早期版本是 `stopService` 后固定 500ms 直接重启，新启动命令让同一实例继续存活，`dataSync` 前台服务没真正停下，系统会抛 `ForegroundServiceDidNotStopInTimeException` 直接杀进程；现在同时把 `stopForeground` 提到清理流程最前面，避免超时。
 4. 未配置时**配置优先于重启**：模式行未连接 → 状态栏只显示 `⚠️需要配置` 且隐藏重启按钮，先把权限配好再谈重启（否则重启也起不来）。
+5. 模式只由引导页下拉和悬浮球状态入口修改；地图追踪设置页里的角色候选「撤销」只恢复它自己负责的候选字段（`CandidateSlot.restore`），不会把整个设置快照写回去——否则撤销窗口期内切的模式会被改回旧值，出现「界面显示 Shizuku、实际注入通道还是无障碍」的不一致。
 
 ## 3. 悬浮球
 

@@ -195,29 +195,39 @@ class ShizukuTouchClient(
      *
      * 多指不能只发一个带全部触点的 ACTION_UP：框架要求逐指 [TouchAction.PointerUp]，最后剩下的
      * 那个才是 [TouchAction.Up]，否则部分触点会留在系统里变成幽灵触摸。
+     *
+     * 抬手失败时**保留未确认的触点**并返回 `false`：调用方据此知道「还没释放干净」，下一次
+     * [releaseAll] 会重试。清空表会让幽灵触点从此失去追踪，[releaseAllAndWait] 也会虚报成功。
      */
     override fun releaseAll(): Boolean = synchronized(lock) {
         if (fingers.isEmpty()) {
-            downTime = 0L
-            true
-        } else {
-            var ok = true
-            while (fingers.size > 1) {
-                val ordered = fingers.values.toList()
-                val key = fingers.keys.last()
-                val lifted = fingers.remove(key) ?: break
-                ok = dispatchLocked(TouchAction.PointerUp, ordered.indexOf(lifted), ordered) && ok
-            }
-            val last = fingers.values.firstOrNull()
-            if (last != null) {
-                ok = dispatchLocked(TouchAction.Up, 0, listOf(last)) && ok
-            }
-            if (!ok) Log.w(TAG, "releaseAll 有抬手事件被系统拒绝，已清空本地触点")
-            releaseFailed = !ok
-            fingers.clear()
-            downTime = 0L
-            ok
+            // 空表但之前有未确认的释放，说明系统侧可能还按着，不能报成功。
+            return releaseFailed.not()
         }
+        var ok = true
+        while (fingers.size > 1) {
+            val ordered = fingers.values.toList()
+            val key = fingers.keys.last()
+            val lifted = fingers[key] ?: break
+            if (!dispatchLocked(TouchAction.PointerUp, ordered.indexOf(lifted), ordered)) {
+                ok = false
+                break
+            }
+            fingers.remove(key)
+        }
+        if (ok && fingers.size == 1) {
+            val key = fingers.keys.first()
+            val last = fingers.getValue(key)
+            if (dispatchLocked(TouchAction.Up, 0, listOf(last))) {
+                fingers.remove(key)
+            } else {
+                ok = false
+            }
+        }
+        releaseFailed = !ok
+        if (fingers.isEmpty()) downTime = 0L
+        if (!ok) Log.w(TAG, "releaseAll 有抬手事件被系统拒绝，保留 ${fingers.size} 个未确认触点等待重试")
+        ok
     }
 
     /** 注入事件本身就是同步的，抬手完成即返回。 */
@@ -281,11 +291,17 @@ class ShizukuTouchClient(
         }
     }
 
-    /** 抬手结果不可信时，先尽力清空一次系统侧触点，再把本地表复位。调用方必须已持有 [lock]。 */
+    /**
+     * 抬手结果不可信时尽力重试一次；`releaseFailed` 由 [releaseAll] 自己维护，这里不预先清标记。
+     * 调用方必须已持有 [lock]。
+     */
     private fun flushUnreliable() {
-        val hadFingers = fingers.isNotEmpty()
-        releaseFailed = false
-        if (hadFingers) releaseAll()
+        if (fingers.isEmpty()) {
+            // 没有待确认的触点就无从重试；清掉标记，避免之后每次按下都做无意义的 flush。
+            releaseFailed = false
+            return
+        }
+        releaseAll()
     }
 
     private fun moveToOne(key: String, x: Float, y: Float): Boolean = synchronized(lock) {

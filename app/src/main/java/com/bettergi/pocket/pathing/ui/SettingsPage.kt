@@ -28,6 +28,33 @@ enum class CandidateSlot(val title: String, val element: String? = null) {
         LongGuardian -> it.copy(guardianLongAvatars = names, guardianShortAvatars = it.guardianShortAvatars - names.toSet())
         else -> it.copy(elementAvatars = it.elementAvatars + (element!! to names))
     } }
+
+    /**
+     * 撤销时只恢复本 slot 负责的字段，其余字段以 [current] 为准。
+     *
+     * 不能把整个快照写回去：撤销按钮有 5 秒有效期，悬浮窗又不挡设置页，窗口期内用户改的其它设置
+     * （触控模式、小道具间隔、地图匹配方式……）会被静默吃掉，其中触控模式还会让注入通道与界面显示不一致。
+     */
+    fun restore(current: PathingSettings, before: PathingSettings): PathingSettings = when (this) {
+        Walker -> current.copy(mainAvatars = before.mainAvatars)
+        // 互斥组一并恢复，撤销「恢复默认」时被移出的角色也能回来。
+        ShortGuardian -> current.copy(
+            guardianShortAvatars = before.guardianShortAvatars,
+            guardianLongAvatars = before.guardianLongAvatars,
+        )
+        LongGuardian -> current.copy(
+            guardianLongAvatars = before.guardianLongAvatars,
+            guardianShortAvatars = before.guardianShortAvatars,
+        )
+        else -> {
+            val key = element!!
+            val previous = before.elementAvatars[key]
+            // 快照里没有这个元素说明当时用的是默认值，删掉键让默认值重新生效。
+            val avatars = if (previous == null) current.elementAvatars - key
+                else current.elementAvatars + (key to previous)
+            current.copy(elementAvatars = avatars)
+        }
+    }
 }
 
 /** 执行和角色各自滚动；所有设置沿用原有存储键，即改即存。 */

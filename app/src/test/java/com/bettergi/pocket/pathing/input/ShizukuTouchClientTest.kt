@@ -191,7 +191,7 @@ class ShizukuTouchClientTest {
     }
 
     @Test
-    fun `release all reports failure but still clears the table`() {
+    fun `failed release all keeps pointers and a retry lifts them`() {
         val injector = RecordingInjector()
         val client = newClient(injector)
         client.padHold(10, 10)
@@ -199,11 +199,36 @@ class ShizukuTouchClientTest {
 
         assertFalse(client.releaseAll())
 
+        // 失败时不清表、也不虚报成功：空转一次仍然失败。
+        assertFalse(client.releaseAll())
+
         injector.accept = true
         injector.frames.clear()
-        assertTrue(client.padHold(20, 20))
-        assertEquals(TouchAction.Down, injector.last().action)
+        assertTrue(client.releaseAll())
+        assertEquals(TouchAction.Up, injector.last().action)
         assertEquals(1, injector.last().pointers.size)
+        // 确认释放之后再调用就是干净成功。
+        assertTrue(client.releaseAll())
+        assertTrue(injector.frames.last().action == TouchAction.Up)
+    }
+
+    @Test
+    fun `failed release all keeps every pointer of a multi touch gesture`() {
+        val injector = RecordingInjector()
+        val client = newClient(injector)
+        client.padHold(10, 10)
+        client.buttonDown("attack", 20, 20)
+        injector.accept = false
+
+        assertFalse(client.releaseAll())
+
+        injector.accept = true
+        injector.frames.clear()
+        assertTrue(client.releaseAll())
+        // 两根手指：先 PointerUp 再 Up，和正常释放一致。
+        assertEquals(TouchAction.PointerUp, injector.frames.first().action)
+        assertEquals(TouchAction.Up, injector.frames.last().action)
+        assertTrue(client.releaseAll())
     }
 
     @Test

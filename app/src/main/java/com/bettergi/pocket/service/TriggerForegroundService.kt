@@ -104,6 +104,7 @@ class TriggerForegroundService : Service() {
             if (!captureController.isRunning()) {
                 requestCapturePermission()
             }
+            if (::actionController.isInitialized) actionController.resume()
             engine.start()
         } else {
             stopScreenShare()
@@ -149,9 +150,11 @@ class TriggerForegroundService : Service() {
         // 触摸客户端（注入设备只有一条触点流），story 变体则用独立的一份。
         actionController = when (activeTouchMode) {
             TouchMode.Accessibility -> AccessibilityAutomationController(overlayController)
-            TouchMode.Shizuku -> ShizukuAutomationController { x, y, ms ->
-                (pathingTouch ?: standaloneTouch()).tap(x, y, ms)
-            }
+            TouchMode.Shizuku -> ShizukuAutomationController(
+                tap = { x, y, ms -> (pathingTouch ?: standaloneTouch()).tap(x, y, ms) },
+                // 暂停时补一次抬手，兜住「点按正按着就停了共享」的情况。
+                releaseAll = { (pathingTouch ?: standaloneTouch()).releaseAll() },
+            )
         }
         engine = TriggerEngine(
             settingsRepository = settingsRepository,
@@ -344,6 +347,7 @@ class TriggerForegroundService : Service() {
                         // 调试入口可能绕过开关；开始捕获后补写开关，监听器此时只会启动引擎。
                         settingsRepository.setScreenShareEnabled(true)
                     }
+                    if (::actionController.isInitialized) actionController.resume()
                     engine.start()
                     Log.d(TAG, "capture started running=${captureController.isRunning()}")
                 } else {
@@ -391,6 +395,8 @@ class TriggerForegroundService : Service() {
         if (::pathingController.isInitialized) {
             pathingController.stop()
         }
+        // 先停自动点击：注入队列里可能还排着点击，共享停了就不该再落到游戏画面上。
+        if (::actionController.isInitialized) actionController.pause()
         engine.stop()
         captureController.stop()
         if (!shutDown) {

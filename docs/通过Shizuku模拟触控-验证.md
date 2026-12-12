@@ -110,6 +110,11 @@ ColorOS 的 `logcat` 主环形缓冲区只有 **128 KiB**，几秒就被系统�
 | 引导页 `assistantStarted` 不复位、视图只 inflate 一次 | 每次创建都 `buildGuide()` 重新 inflate + 绑定；观察到「运行过又停了」时复位自动拉起标记 |
 | `ShizukuInputManager.attach` 在所有进程调用，但 provider 只注册在主进程 | 移到主进程判断之后 |
 | 自动点击从异步变同步，会阻塞识别线程 | `ShizukuAutomationController` 自带 `HandlerThread` 串行执行点击，服务销毁时 `close()` |
+| **按下类入口仍在主线程同步注入（卡死链）** | `padHold` / `buttonDown` / `dragBegin`（以及 `padRelease` / `buttonUp` / `dragEnd` / `releaseAll`）改成和 `tap` 一样：主线程只让开落点并等一帧，注入在工作线程做；`releaseAll` 在主线程调用时（Shizuku binder 死亡回调）转到单独线程执行。顺带修掉「每次 padHold 都重复让开」导致的 `passthroughDepth` 泄漏 |
+| **`releaseAll` 失败仍清空触点表、空表虚报成功** | 改成「派发成功才移除」：失败时保留未确认触点、置 `releaseFailed`、返回 `false`，下一次 `releaseAll` 重试；空表但 `releaseFailed` 仍为 true 时返回 `false`，不再无条件成功；`flushUnreliable` 不再预先清标记，改由 `releaseAll` 自己维护 |
+| **停止共享后排队中的自动点击仍会注入** | `AutomationController` 增加 `pause()` / `resume()`；`ShizukuAutomationController.pause()` 关掉接受标记、清空自己的点击队列，并在队列尾部补一次 `releaseAll()`（排在执行中的点击之后）；`AccessibilityAutomationController` 只关接受标记，不清主线程队列（里面还排着恢复悬浮窗穿透的任务）。`stopScreenShare()` 调 `pause()`，屏幕共享重新开始或捕获成功时调 `resume()` |
+| **角色候选页「撤销」整体回写快照，会连带把触控模式改回旧值** | 撤销改成只覆盖本页负责的字段：新增 `CandidateSlot.restore(current, before)`，以当前值为底、只 copy 对应候选（生存位连互斥组一起恢复），其余设置（含 `touchMode`）保持用户最新改动 |
+| **`AutoClickSetup.open` 忽略 `requestPermission` 返回值** | 请求授权失败（`state()` 与 `pingBinder()` 之间 binder 刚好断开）时回退到 `openShizuku(context)`：用户至少能看到 Shizuku 应用或下载页，不会只收到一条 toast 后无路可走 |
 
 ## 6. 已知限制
 
