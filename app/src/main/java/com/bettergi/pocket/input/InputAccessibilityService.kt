@@ -126,9 +126,10 @@ class InputAccessibilityService : AccessibilityService() {
             return remoteStatus()?.getBoolean(KEY_CONNECTED, false) == true
         }
 
-        /** `true`/`false` 表示原神是否在前台；无障碍未连接或尚未观察到窗口时为 `null`。 */
+        /** `true`/`false` 表示原神是否在前台；没有使用情况记录时为 `null`。 */
         fun isGenshinInForeground(): Boolean? {
-            if (!isConnected()) return null
+            // 判据是使用情况访问，与无障碍是否连接无关：Shizuku 模式没有无障碍服务也要能判断，
+            // 否则自动启动原神、路线前置检查都会拿不到结果。未授权时返回 null，交给调用方放行。
             usageForegroundPackage()?.let { pkg ->
                 val playing = GenshinPackages.isGenshinPackage(pkg)
                 if (!playing) Log.i("BetterGI.Pathing", "foreground package=$pkg")

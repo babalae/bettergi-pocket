@@ -40,10 +40,11 @@ class MainActivity : AppCompatActivity() {
     private val modes = arrayOf(TouchMode.Accessibility, TouchMode.Shizuku)
 
     private var launchReady = false
-    private var guideShown = false
-
     /** 本次页面已经自动拉起过助手，避免每次 onResume 都重复发送启动命令。 */
     private var assistantStarted = false
+
+    /** 上一轮刷新时助手是否在运行，用来识别「运行过又被停掉」。 */
+    private var assistantRunning = false
 
     private var dropdownMode: TextView? = null
     private var modePopup: PopupWindow? = null
@@ -73,14 +74,14 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         launchReady = true
         BaiduAnalytics.start()
-        showGuide()
+        buildGuide()
         ensureAssistantStarted()
     }
 
     override fun onResume() {
         super.onResume()
         if (isFinishing || !launchReady) return
-        showGuide()
+        refreshGuide()
         ensureAssistantStarted()
     }
 
@@ -119,18 +120,20 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun showGuide() {
-        if (!guideShown) {
-            guideShown = true
-            setContentView(R.layout.activity_main)
-            ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main)) { view, insets ->
-                val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
-                insets
-            }
-            bindGuide()
-            requestNotificationPermissionIfNeeded()
+    /** 每次创建 Activity（含旋转重建）都重新 inflate 并绑定，避免持有已销毁的 View。 */
+    private fun buildGuide() {
+        setContentView(R.layout.activity_main)
+        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main)) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
         }
+        bindGuide()
+        requestNotificationPermissionIfNeeded()
+    }
+
+    /** 回到页面时刷新状态并重新排队轮询。 */
+    private fun refreshGuide() {
         refreshStates()
         main.removeCallbacks(refreshLoop)
         main.postDelayed(refreshLoop, TICK_MS)
@@ -209,6 +212,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshStates() {
         val running = TriggerForegroundService.isRunning()
+        // 助手被系统回收或用户从悬浮球退出后，下次回到页面应该能自动拉起；
+        // 启动中的那一两秒还不算「运行过」，不要把本次启动标记清掉。
+        if (assistantRunning && !running) assistantStarted = false
+        assistantRunning = running
         val mode = TouchModeStore.get(this)
         val connected = AutoClickSetup.isConnected(this, mode)
         val overlayGranted = Settings.canDrawOverlays(this)
@@ -254,7 +261,7 @@ class MainActivity : AppCompatActivity() {
     /** 修改模式后需要重启助手才会生效：先让系统销毁旧实例，稍后再用新设置拉起。 */
     private fun restartAssistant() {
         AssistantRestart.restart(this)
-        main.postDelayed({ if (guideShown && !isFinishing) refreshStates() }, RESTART_SETTLE_MS)
+        main.postDelayed({ if (!isFinishing && !isDestroyed) refreshStates() }, RESTART_SETTLE_MS)
     }
 
     private fun requestNotificationPermissionIfNeeded() {

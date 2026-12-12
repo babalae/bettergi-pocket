@@ -38,7 +38,9 @@
 
 - `TouchMode`（`accessibility` / `shizuku`）存 `pathing_settings` 的 `touchMode` 键（`TouchModeStore`）。
 - `TriggerForegroundService` 启动时读模式，`activeTouchMode` 记录「当前实例实际生效的模式」；`PathingController` 按模式注入 `PassthroughTouchClient(delegate = 无障碍 / Shizuku)`。
+- **自动点击也跟随模式**：`TriggerEngine` 的 `actionController` 在 Shizuku 模式下换成 `ShizukuAutomationController`，它复用地图追踪的同一个 `PassthroughTouchClient`（注入设备只有一条触点流，两个客户端各自注入会抢 pointerId、把后一个 DOWN 当重复按下）。所以剧情跳过、自动拾取在 Shizuku 模式下同样可用，只是点击从「派发无障碍手势」变成「直接注入 MOVE」。无障碍模式仍走原来的 `AccessibilityAutomationController`。
 - 执行前置检查 `PathingController.preflight()`：Shizuku 模式要求 `ShizukuInputManager.isReady()`，否则给出「未安装 Shizuku / Shizuku 未运行 / Shizuku 未授权」并带 `PathingPreflight.Action.Shizuku`，界面据此显示「去开启」。
+- 前台判断只看使用情况访问（`UsageStats`），不再要求无障碍连接：`isGenshinInForeground()` 在 Shizuku 模式下同样有效，自动启动原神与路线前置检查都不会因为没开无障碍而失效；没授「使用情况访问」时返回 `null`，调用方按「未知」放行。
 - 悬浮窗把触摸交给游戏：`PassthroughTouchClient` 在点击/拖动落点靠近悬浮窗时临时打开穿透，结束后恢复；`dragStep` 的让开落点仍在主线程维护，底层注入放到路线线程（避免按帧 sleep 占住 UI 线程）。
 - 兜底：binder 死亡 → 清空触点并恢复悬浮窗拦截；用户拒绝授权 → 触控模式退回无障碍并 toast 提示。
 
@@ -89,10 +91,25 @@ ColorOS 的 `logcat` 主环形缓冲区只有 **128 KiB**，几秒就被系统�
 | 点击异常（注入被拒 / 派发失败） | 0 | 0 |
 | `卡死回退未成功` | 3 次 | 3 次（路线自身的卡死回退超时，与本改动无关） |
 
-单元测试：`ShizukuTouchClientTest` 11 项（触点表、多指、插值、拆帧、失败语义）、`CameraControlTest` 13 项。
+单元测试：`ShizukuTouchClientTest` 13 项（触点表、多指、插值、拆帧、双指越界、抬手失败重试）、`CameraControlTest` 13 项。
 
-## 5. 已知限制
+## 5. 评审后的修正
+
+代码评审提了几处问题，按严重程度处理：
+
+| 问题 | 处理 |
+| --- | --- |
+| 自动剧情/拾取在 Shizuku 模式静默失效（`actionController` 写死无障碍） | `TriggerEngine` 的 `actionController` 按模式选择；Shizuku 模式复用地图追踪的 `PassthroughTouchClient`，保证一条触点流 |
+| 前台判断依赖无障碍连接，Shizuku 模式下自动启动原神失效 | `isGenshinInForeground()` 去掉 `isConnected()` 前置判断，只看使用情况访问；未授权仍返回 `null` |
+| `pinch` 右边界条件写错（`centerX + radius < 0f` 恒不成立） | 改为 `centerX + radius >= screenWidth()`，越界直接拒绝；宽度由调用方注入，单测可替换 |
+| `release` 先删触点再派发，失败会留幽灵触点 | 派发成功才删；失败保留记录并记警告，交给下一次 `releaseAll` 重试；`releaseAll` 仍保证清空 |
+| `installedOnce` 缓存导致卸载 Shizuku 后状态误报 | 去掉缓存，每次查 PackageManager |
+| 引导页 `assistantStarted` 不复位、视图只 inflate 一次 | 每次创建都 `buildGuide()` 重新 inflate + 绑定；观察到「运行过又停了」时复位自动拉起标记 |
+| `ShizukuInputManager.attach` 在所有进程调用，但 provider 只注册在主进程 | 移到主进程判断之后 |
+
+## 6. 已知限制
 
 - 注入依赖 Shizuku 权限，Shizuku 被系统杀掉或用户撤销授权后需要重新配置；此时状态行显示「未连接，点击前往配置」。
 - 一步拆帧会把单个大位移的控制时长拉到约 80ms，视角闭环每步总耗时相应变长；实测转向超时归零、整段路线更快。
 - 多指手势依赖游戏的触摸处理，目前只覆盖摇杆 + 视角 + 点按/长按的组合，未做压力测试。
+- Shizuku 模式的自动点击与地图追踪共用触摸客户端，同时发生时会串行排队（单条触点流的固有限制）。

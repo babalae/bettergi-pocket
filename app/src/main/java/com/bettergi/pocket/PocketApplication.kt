@@ -18,9 +18,9 @@ class PocketApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         InputAccessibilityService.attach(this)
-        // 触控模式的前置检查与状态行都可能在没有 Activity 的地方读 Shizuku 状态。
-        ShizukuInputManager.attach(this)
         if (currentProcessName() != packageName) return
+        // Shizuku 的 provider 只在主进程注册，触控模式的状态查询也只在主进程用到。
+        ShizukuInputManager.attach(this)
         // 只准备主进程的统计配置；SDK 在用户授权且进入应用后才启动。
         BaiduAnalytics.prepare(this)
         if (!OpenCvRuntime.ensureLoaded()) {

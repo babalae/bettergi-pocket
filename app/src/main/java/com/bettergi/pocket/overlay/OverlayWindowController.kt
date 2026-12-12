@@ -276,8 +276,9 @@ class OverlayWindowController(
             if (!updatingUi) {
                 if (!settingsRepository.get().screenShareEnabled) { hintNeedShare(); updatingUi = true
                     switchAutoSkip?.isChecked = settingsRepository.get().autoSkipEnabled; updatingUi = false }
-                else { settingsRepository.setAutoSkipEnabled(checked); BaiduAnalytics.event("auto_skip_toggle", checked.toString())
-                    if (checked) InputAccessibilityService.ensureEnabled(themedContext, "请开启无障碍权限，才能模拟点击对话选项") }
+                // 只切换开关，不跳无障碍设置：Shizuku 模式下点击通道本来就不需要无障碍服务，
+                // 通道没连上时由状态行和警告条的「需要配置」提示，跳转只由用户点按钮触发。
+                else { settingsRepository.setAutoSkipEnabled(checked); BaiduAnalytics.event("auto_skip_toggle", checked.toString()) }
             }
         }
         rowAutoSkip?.setOnClickListener { if (!settingsRepository.get().screenShareEnabled) hintNeedShare() else switchAutoSkip?.toggle() }
@@ -288,7 +289,6 @@ class OverlayWindowController(
         autoLaunchChip?.setOnClickListener { settingsRepository.setAutoLaunchGenshinEnabled(!settingsRepository.get().autoLaunchGenshinEnabled) }
         switchAutoPick?.setOnCheckedChangeListener { _, checked -> if (!updatingUi) {
             settingsRepository.setAutoPickEnabled(checked); BaiduAnalytics.event("auto_pick_toggle", checked.toString())
-            if (checked) InputAccessibilityService.ensureEnabled(themedContext, "请开启无障碍权限，才能模拟点击拾取")
         } }
         OverlayUi.leadingIcon(quickSkipChip!!, R.drawable.ic_ui_fast_forward, size = 14)
         OverlayUi.leadingIcon(autoLaunchChip!!, R.drawable.ic_ui_autorenew, size = 14)

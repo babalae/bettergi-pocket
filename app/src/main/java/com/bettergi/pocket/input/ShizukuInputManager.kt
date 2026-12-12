@@ -73,9 +73,6 @@ object ShizukuInputManager : TouchEventInjector {
 
     /** 只缓存「装过」：装过不会因为 Shizuku 被杀而消失，没装过则每次重新查。 */
     @Volatile
-    private var installedOnce = false
-
-    @Volatile
     private var listenersRegistered = false
 
     /** 设置行需要读取状态，服务启动时注入 application context。 */
@@ -398,8 +395,8 @@ object ShizukuInputManager : TouchEventInjector {
 
     @Suppress("DEPRECATION")
     private fun isInstalled(context: Context): Boolean {
-        if (installedOnce) return true
-        val installed = try {
+        // 不缓存：用户卸载 Shizuku 后状态要能立刻变成「未安装」，否则引导会去启动一个不存在的应用。
+        return try {
             context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
             true
         } catch (_: PackageManager.NameNotFoundException) {
@@ -407,8 +404,6 @@ object ShizukuInputManager : TouchEventInjector {
         } catch (_: RuntimeException) {
             false
         }
-        if (installed) installedOnce = true
-        return installed
     }
 
     private fun startQuietly(context: Context, intent: Intent): Boolean = try {

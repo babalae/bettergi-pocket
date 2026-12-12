@@ -26,7 +26,8 @@ class ShizukuTouchClientTest {
         fun last(): TouchFrame = frames.last()
     }
 
-    private fun newClient(injector: RecordingInjector) = ShizukuTouchClient(injector) { 0 }
+    private fun newClient(injector: RecordingInjector) =
+        ShizukuTouchClient(injector, displayId = { 0 }, screenWidth = { Int.MAX_VALUE })
 
     @Test
     fun `pad hold then button down sends pointer down with both pointers`() {
@@ -203,6 +204,36 @@ class ShizukuTouchClientTest {
         assertTrue(client.padHold(20, 20))
         assertEquals(TouchAction.Down, injector.last().action)
         assertEquals(1, injector.last().pointers.size)
+    }
+
+    @Test
+    fun `failed single release keeps the pointer for a later retry`() {
+        val injector = RecordingInjector()
+        val client = newClient(injector)
+        client.padHold(10, 10)
+        injector.accept = false
+
+        assertFalse(client.padRelease())
+
+        // 抬手没送出去时保留触点，下一次 releaseAll 还能把它清掉，不会产生本地追踪不到的幽灵触点。
+        injector.accept = true
+        injector.frames.clear()
+        assertTrue(client.releaseAll())
+        assertEquals(TouchAction.Up, injector.last().action)
+        assertEquals(1, injector.last().pointers.size)
+    }
+
+    @Test
+    fun `pinch rejects spans that fall outside the screen`() {
+        val injector = RecordingInjector()
+        val client = ShizukuTouchClient(injector, screenWidth = { 1000 })
+
+        // 半径 50：左边触点到 -10、右边触点到 1030，都要拒绝。
+        assertFalse(client.pinch(40, 500, 100, 100, 16L))
+        assertFalse(client.pinch(980, 500, 100, 100, 16L))
+        assertTrue(injector.frames.isEmpty())
+
+        assertTrue(client.pinch(500, 500, 100, 100, 16L))
     }
 
     @Test

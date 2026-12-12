@@ -23,6 +23,7 @@ import com.bettergi.pocket.genshin.GenshinLauncher
 import com.bettergi.pocket.input.AccessibilityAutomationController
 import com.bettergi.pocket.input.AutoClickSetup
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.input.ShizukuAutomationController
 import com.bettergi.pocket.input.ShizukuInputManager
 import com.bettergi.pocket.overlay.OverlayWindowController
 import com.bettergi.pocket.pathing.PathingController
@@ -33,6 +34,7 @@ import com.bettergi.pocket.pathing.executor.ScreenCaptureFrameSource
 import com.bettergi.pocket.pathing.input.AccessibilityTouchClient
 import com.bettergi.pocket.pathing.input.PassthroughTouchClient
 import com.bettergi.pocket.pathing.input.ShizukuTouchClient
+import com.bettergi.pocket.pathing.input.TouchClient
 import com.bettergi.pocket.pathing.input.TouchMode
 import com.bettergi.pocket.pathing.input.TouchModeStore
 import com.bettergi.pocket.pathing.map.MapManager
@@ -60,7 +62,11 @@ class TriggerForegroundService : Service() {
     private lateinit var pathingSettingsRepository: PathingSettingsRepository
     private lateinit var pathingRouteStore: PathingRouteStore
     private lateinit var pathingWindow: PathingWindow
-    private val debugRecoveryRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var debugRecoveryRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 地图追踪的触摸客户端；Shizuku 模式的自动点击也复用它，保证只有一条触点流。 */
+    @Volatile
+    private var pathingTouch: TouchClient? = null
 
     /** Shizuku 监听要在服务销毁时摘掉，否则静态回调会一直持有这个服务实例。 */
     private var shizukuDeathListener: (() -> Unit)? = null
@@ -125,7 +131,14 @@ class TriggerForegroundService : Service() {
                 AutoPickFeature(),
                 AutoSkipFeature(recognitionAssets, overlayController),
             ),
-            actionController = AccessibilityAutomationController(overlayController),
+            // 自动点击也要跟随触控模式：Shizuku 模式不经过无障碍服务，且必须复用地图追踪的
+            // 触摸客户端（注入设备只有一条触点流，两个客户端会互抢 pointerId）。
+            actionController = when (activeTouchMode) {
+                TouchMode.Accessibility -> AccessibilityAutomationController(overlayController)
+                TouchMode.Shizuku -> ShizukuAutomationController { x, y, ms ->
+                    pathingTouch?.tap(x, y, ms) == true
+                }
+            },
         )
         if (BuildConfig.PATHING_ENABLED) initializePathing()
         settingsRepository.addListener(settingsListener)
@@ -139,14 +152,15 @@ class TriggerForegroundService : Service() {
         phoneHud = loadPhoneHud(recognitionAssets)
         // 触控模式只在构造 controller 时读取一次，切换模式需要重启服务（设计文档 5.2）。
         val touchMode = activeTouchMode
-        val shizukuTouch = ShizukuTouchClient()
         val touch = PassthroughTouchClient(
             overlayController,
             delegate = when (touchMode) {
-                TouchMode.Shizuku -> shizukuTouch
+                // 只有 Shizuku 模式才需要注入客户端，无障碍模式不用再建一份。
+                TouchMode.Shizuku -> ShizukuTouchClient(screenWidth = { resources.displayMetrics.widthPixels })
                 TouchMode.Accessibility -> AccessibilityTouchClient
             },
         )
+        pathingTouch = touch
         registerShizukuListeners(touch)
         pathingController = PathingController(
             frames = ScreenCaptureFrameSource(captureController),

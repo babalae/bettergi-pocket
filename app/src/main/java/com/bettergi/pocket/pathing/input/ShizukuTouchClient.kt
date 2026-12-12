@@ -1,6 +1,7 @@
 package com.bettergi.pocket.pathing.input
 
 import android.os.SystemClock
+import android.util.Log
 import android.view.Display
 import com.bettergi.pocket.input.ShizukuInputManager
 import com.bettergi.pocket.input.TouchAction
@@ -27,10 +28,12 @@ import kotlin.math.roundToInt
  *
  * @param input 注入通道，单元测试传入记录式假实现
  * @param displayId 目标屏幕；默认屏即可（往游戏所在的虚拟屏注入试过，收益不抵复杂度，已回退）
+ * @param screenWidth 屏幕宽度，用于拒绝越界的双指手势
  */
 class ShizukuTouchClient(
     private val input: TouchEventInjector = ShizukuInputManager,
     private val displayId: () -> Int = { Display.DEFAULT_DISPLAY },
+    private val screenWidth: () -> Int = { Int.MAX_VALUE },
 ) : TouchClient {
     private class Finger(val pointerId: Int, var x: Float, var y: Float)
 
@@ -150,7 +153,8 @@ class ShizukuTouchClient(
         val start = startSpan / 2f
         val end = endSpan / 2f
         val radius = maxOf(start, end)
-        if (centerX - radius < 0f || centerX + radius < 0f) return false
+        // 双指要完整落在屏幕内，否则会注入越界坐标。
+        if (centerX - radius < 0f || centerX + radius >= screenWidth()) return false
         val leftKey = gestureKey("pinchL")
         val rightKey = gestureKey("pinchR")
         if (!hold(leftKey, (centerX - start).roundToInt(), centerY)) return false
@@ -202,6 +206,7 @@ class ShizukuTouchClient(
             if (last != null) {
                 ok = dispatchLocked(TouchAction.Up, 0, listOf(last)) && ok
             }
+            if (!ok) Log.w(TAG, "releaseAll 有抬手事件被系统拒绝，已清空本地触点")
             fingers.clear()
             downTime = 0L
             ok
@@ -246,7 +251,7 @@ class ShizukuTouchClient(
 
     private fun release(key: String): Boolean = synchronized(lock) {
         val ordered = fingers.values.toList()
-        val finger = fingers.remove(key)
+        val finger = fingers[key]
         if (finger == null) {
             // 没有按下的触点也要成功：重复抬手不算失败。
             true
@@ -255,7 +260,13 @@ class ShizukuTouchClient(
             val action = if (ordered.size <= 1) TouchAction.Up else TouchAction.PointerUp
             // PointerUp 的事件仍要带上正在抬起的这个触点，actionIndex 指向它。
             val ok = dispatchLocked(action, index, ordered)
-            if (fingers.isEmpty()) downTime = 0L
+            if (ok) {
+                fingers.remove(key)
+                if (fingers.isEmpty()) downTime = 0L
+            } else {
+                // 抬手没送到系统：保留记录，交给下一次 releaseAll 重试，避免产生本地无法追踪的幽灵触点。
+                Log.w(TAG, "抬手失败，保留触点 $key（${ordered.size} 个按住）")
+            }
             ok
         }
     }
@@ -352,6 +363,7 @@ class ShizukuTouchClient(
         ceil(durationMs.toDouble() / FRAME_MS).toInt().coerceIn(1, MAX_INTERPOLATION_STEPS)
 
     private companion object {
+        const val TAG = "BetterGI.Shizuku"
         const val PAD_ID = "pad"
         const val DRAG_ID = "drag"
 
