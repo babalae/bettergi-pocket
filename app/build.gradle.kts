@@ -153,6 +153,9 @@ dependencies {
     implementation(libs.androidx.constraintlayout)
     implementation(libs.opencv)
     implementation(libs.mlkit.text.recognition.chinese)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
+    implementation(libs.hiddenapibypass)
     testImplementation(libs.junit)
     val desktopOpenCv = file("libs/opencv-4.9.0-0.jar")
     if (desktopOpenCv.exists()) {

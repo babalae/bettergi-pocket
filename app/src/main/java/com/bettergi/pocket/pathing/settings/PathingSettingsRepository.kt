@@ -1,6 +1,8 @@
 package com.bettergi.pocket.pathing.settings
 
 import android.content.Context
+import com.bettergi.pocket.pathing.input.TouchMode
+import com.bettergi.pocket.pathing.input.TouchModeStore
 import com.bettergi.pocket.pathing.party.AvatarCatalog
 import org.json.JSONArray
 import com.bettergi.pocket.pathing.map.MapMatchingMethod
@@ -10,7 +12,7 @@ import com.bettergi.pocket.pathing.map.MapMatchingMethod
  * 悬浮窗输入小道具间隔并独立启用，点按切换默认地图匹配方式。
  */
 class PathingSettingsRepository(context: Context) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences(TouchModeStore.PREFS_NAME, Context.MODE_PRIVATE)
 
     private val catalog by lazy { AvatarCatalog.load(context.applicationContext.assets) }
 
@@ -27,6 +29,7 @@ class PathingSettingsRepository(context: Context) {
         elementAvatars = ELEMENTS.associateWith { element ->
             readCandidates("elementCandidates_$element", "element_$element", defaultElementCandidates(element))
         },
+        touchMode = TouchMode.resolve(prefs.getString(TouchModeStore.KEY_TOUCH_MODE, null)),
     )
 
     fun toggleMapMatchingMethod(): PathingSettings = update {
@@ -45,6 +48,7 @@ class PathingSettingsRepository(context: Context) {
             .putInt(KEY_GADGET, updated.useGadgetIntervalMs)
             .putBoolean(KEY_GADGET_ENABLED, updated.useGadgetEnabled)
             .putString(KEY_MAP_MATCHING, updated.mapMatchingMethod.value)
+            .putString(TouchModeStore.KEY_TOUCH_MODE, updated.touchMode.value)
             .putString("mainAvatars", JSONArray(updated.mainAvatars.distinct()).toString())
             .putString("guardianShortAvatars", JSONArray(updated.guardianShortAvatars.distinct()).toString())
             .putString("guardianLongAvatars", JSONArray(updated.guardianLongAvatars.distinct()).toString())
@@ -77,7 +81,7 @@ class PathingSettingsRepository(context: Context) {
     }
 
     companion object {
-        const val PREFS_NAME = "pathing_settings"
+        const val PREFS_NAME = TouchModeStore.PREFS_NAME
         val ELEMENTS = listOf("Hydro", "Electro", "Anemo", "Pyro")
         private const val KEY_GADGET = "useGadgetIntervalMs"
         private const val KEY_GADGET_ENABLED = "useGadgetEnabled"

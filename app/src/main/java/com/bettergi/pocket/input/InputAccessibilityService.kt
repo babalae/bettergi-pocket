@@ -7,8 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -92,8 +91,6 @@ class InputAccessibilityService : AccessibilityService() {
         private const val KEY_ID = "id"
         private const val KEY_DURATION = "duration"
         private const val KEY_OK = "ok"
-        private const val BIND_GRACE_MS = 2000L
-        private const val BIND_POLL_MS = 250L
 
         @Volatile
         private var instance: InputAccessibilityService? = null
@@ -113,9 +110,6 @@ class InputAccessibilityService : AccessibilityService() {
         @Volatile
         private var appContext: Context? = null
 
-        private val recoverHandler = Handler(Looper.getMainLooper())
-        private var recoverCheck: Runnable? = null
-
         private val TRANSIENT_PACKAGES = setOf(
             "android",
             "com.android.systemui",
@@ -133,9 +127,10 @@ class InputAccessibilityService : AccessibilityService() {
             return remoteStatus()?.getBoolean(KEY_CONNECTED, false) == true
         }
 
-        /** `true`/`false` 表示原神是否在前台；无障碍未连接或尚未观察到窗口时为 `null`。 */
+        /** `true`/`false` 表示原神是否在前台；没有使用情况记录时为 `null`。 */
         fun isGenshinInForeground(): Boolean? {
-            if (!isConnected()) return null
+            // 判据是使用情况访问，与无障碍是否连接无关：Shizuku 模式没有无障碍服务也要能判断，
+            // 否则自动启动原神、路线前置检查都会拿不到结果。未授权时返回 null，交给调用方放行。
             usageForegroundPackage()?.let { pkg ->
                 val playing = GenshinPackages.isGenshinPackage(pkg)
                 if (!playing) Log.i("BetterGI.Pathing", "foreground package=$pkg")
@@ -143,6 +138,20 @@ class InputAccessibilityService : AccessibilityService() {
             }
             // 游戏窗口经常没有无障碍事件。没有使用情况记录时不要用过期包名把原神判成后台。
             return null
+        }
+
+        /**
+         * 是否已授予「使用情况访问」。前台判断完全依赖它，Shizuku 模式没有无障碍服务时更要先确认。
+         */
+        fun hasUsageAccess(context: Context): Boolean = try {
+            val ops = context.getSystemService(android.app.AppOpsManager::class.java) ?: return false
+            ops.checkOpNoThrow(
+                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                context.packageName,
+            ) == android.app.AppOpsManager.MODE_ALLOWED
+        } catch (_: Throwable) {
+            false
         }
 
         /**
@@ -223,31 +232,6 @@ class InputAccessibilityService : AccessibilityService() {
             Toast.makeText(context, prompt, Toast.LENGTH_LONG).show()
             openSettings(context)
             return false
-        }
-
-        fun promptIfDisconnected(context: Context, graceMs: Long = BIND_GRACE_MS) {
-            val app = context.applicationContext
-            cancelRecoverCheck()
-            val startedAt = SystemClock.uptimeMillis()
-            val runnable = object : Runnable {
-                override fun run() {
-                    if (isConnected()) return
-                    if (SystemClock.uptimeMillis() - startedAt < graceMs) {
-                        recoverHandler.postDelayed(this, BIND_POLL_MS)
-                        return
-                    }
-                    if (isEnabledInSettings(app)) {
-                        ensureEnabled(app)
-                    }
-                }
-            }
-            recoverCheck = runnable
-            recoverHandler.post(runnable)
-        }
-
-        fun cancelRecoverCheck() {
-            recoverCheck?.let(recoverHandler::removeCallbacks)
-            recoverCheck = null
         }
 
         fun click(x: Int, y: Int, durationMs: Long = 50L): Boolean {

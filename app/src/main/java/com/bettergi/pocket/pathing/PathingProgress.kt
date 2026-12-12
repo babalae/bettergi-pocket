@@ -9,5 +9,5 @@ data class PathingProgress(
 
 data class PathingPreflight(val reason: String? = null, val action: Action? = null) {
     val ready: Boolean get() = reason == null
-    enum class Action { ScreenShare, Accessibility }
+    enum class Action { ScreenShare, Accessibility, Shizuku }
 }

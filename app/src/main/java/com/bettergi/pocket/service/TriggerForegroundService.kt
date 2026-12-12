@@ -21,14 +21,23 @@ import com.bettergi.pocket.feature.autoskip.AutoSkipFeature
 import com.bettergi.pocket.genshin.GenshinLaunchMonitor
 import com.bettergi.pocket.genshin.GenshinLauncher
 import com.bettergi.pocket.input.AccessibilityAutomationController
+import com.bettergi.pocket.input.AutoClickSetup
+import com.bettergi.pocket.input.AutomationController
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.input.ShizukuAutomationController
+import com.bettergi.pocket.input.ShizukuInputManager
 import com.bettergi.pocket.overlay.OverlayWindowController
 import com.bettergi.pocket.pathing.PathingController
 import com.bettergi.pocket.pathing.PathingLayout
 import com.bettergi.pocket.pathing.ui.PathingWindow
 import com.bettergi.pocket.pathing.PathingPreflight
 import com.bettergi.pocket.pathing.executor.ScreenCaptureFrameSource
+import com.bettergi.pocket.pathing.input.AccessibilityTouchClient
 import com.bettergi.pocket.pathing.input.PassthroughTouchClient
+import com.bettergi.pocket.pathing.input.ShizukuTouchClient
+import com.bettergi.pocket.pathing.input.TouchClient
+import com.bettergi.pocket.pathing.input.TouchMode
+import com.bettergi.pocket.pathing.input.TouchModeStore
 import com.bettergi.pocket.pathing.map.MapManager
 import com.bettergi.pocket.pathing.settings.PathingRouteStore
 import java.io.File
@@ -50,11 +59,39 @@ class TriggerForegroundService : Service() {
     private lateinit var recognitionAssets: RecognitionAssets
     private var phoneHud: PhoneHud? = null
     private lateinit var engine: TriggerEngine
+    private lateinit var actionController: AutomationController
     private lateinit var pathingController: PathingController
     private lateinit var pathingSettingsRepository: PathingSettingsRepository
     private lateinit var pathingRouteStore: PathingRouteStore
     private lateinit var pathingWindow: PathingWindow
     private val debugRecoveryRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 地图追踪的触摸客户端；Shizuku 模式的自动点击优先复用它，保证只有一条触点流。 */
+    @Volatile
+    private var pathingTouch: TouchClient? = null
+
+    /**
+     * story 变体（`PATHING_ENABLED=false`）没有地图追踪，自动点击需要自己的注入客户端。
+     * 此时不存在与地图追踪抢触点流的可能，单独一份即可；懒创建，用不到就不建。
+     */
+    @Volatile
+    private var standaloneTouchInstance: TouchClient? = null
+
+    private fun standaloneTouch(): TouchClient {
+        standaloneTouchInstance?.let { return it }
+        return synchronized(this) {
+            standaloneTouchInstance ?: PassthroughTouchClient(
+                overlayController,
+                ShizukuTouchClient(
+                    screenWidth = { resources.displayMetrics.widthPixels },
+                    screenHeight = { resources.displayMetrics.heightPixels },
+                ),
+            ).also { standaloneTouchInstance = it }
+        }
+    }
+
+    /** Shizuku 监听要在服务销毁时摘掉，否则静态回调会一直持有这个服务实例。 */
+    private var shizukuDeathListener: (() -> Unit)? = null
 
     @Volatile
     private var requestingCapturePermission = false
@@ -67,6 +104,7 @@ class TriggerForegroundService : Service() {
             if (!captureController.isRunning()) {
                 requestCapturePermission()
             }
+            if (::actionController.isInitialized) actionController.resume()
             engine.start()
         } else {
             stopScreenShare()
@@ -75,6 +113,8 @@ class TriggerForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // 本次实例实际使用的自动点击模式；改设置后要重启服务才会生效，引导页据此提示。
+        activeTouchMode = TouchModeStore.get(this)
         settingsRepository = TriggerSettingsRepository(applicationContext)
         captureController = ScreenCaptureController(applicationContext) {
             if (settingsRepository.get().screenShareEnabled) {
@@ -106,6 +146,16 @@ class TriggerForegroundService : Service() {
             canAutoLaunch = { !requestingCapturePermission && !shutDown },
         )
         recognitionAssets = RecognitionAssets(applicationContext.assets)
+        // 自动点击也要跟随触控模式：Shizuku 模式不经过无障碍服务。有地图追踪时复用同一个
+        // 触摸客户端（注入设备只有一条触点流），story 变体则用独立的一份。
+        actionController = when (activeTouchMode) {
+            TouchMode.Accessibility -> AccessibilityAutomationController(overlayController)
+            TouchMode.Shizuku -> ShizukuAutomationController(
+                tap = { x, y, ms -> (pathingTouch ?: standaloneTouch()).tap(x, y, ms) },
+                // 暂停时补一次抬手，兜住「点按正按着就停了共享」的情况。
+                releaseAll = { (pathingTouch ?: standaloneTouch()).releaseAll() },
+            )
+        }
         engine = TriggerEngine(
             settingsRepository = settingsRepository,
             captureController = captureController,
@@ -113,17 +163,34 @@ class TriggerForegroundService : Service() {
                 AutoPickFeature(),
                 AutoSkipFeature(recognitionAssets, overlayController),
             ),
-            actionController = AccessibilityAutomationController(overlayController),
+            actionController = actionController,
         )
         if (BuildConfig.PATHING_ENABLED) initializePathing()
+        // Shizuku 兜底与地图追踪无关：story 变体也要注册（binder 死亡释放触点、拒绝授权回退模式）。
+        if (activeTouchMode == TouchMode.Shizuku) registerShizukuListeners()
         settingsRepository.addListener(settingsListener)
         genshinLaunchMonitor.start()
+        running = true
     }
 
     private fun initializePathing() {
         pathingSettingsRepository = PathingSettingsRepository(applicationContext)
         pathingRouteStore = PathingRouteStore(applicationContext)
         phoneHud = loadPhoneHud(recognitionAssets)
+        // 触控模式只在构造 controller 时读取一次，切换模式需要重启服务（设计文档 5.2）。
+        val touchMode = activeTouchMode
+        val touch = PassthroughTouchClient(
+            overlayController,
+            delegate = when (touchMode) {
+                // 只有 Shizuku 模式才需要注入客户端，无障碍模式不用再建一份。
+                TouchMode.Shizuku -> ShizukuTouchClient(
+                    screenWidth = { resources.displayMetrics.widthPixels },
+                    screenHeight = { resources.displayMetrics.heightPixels },
+                )
+                TouchMode.Accessibility -> AccessibilityTouchClient
+            },
+        )
+        pathingTouch = touch
         pathingController = PathingController(
             frames = ScreenCaptureFrameSource(captureController),
             partyAssets = applicationContext.assets,
@@ -144,7 +211,8 @@ class TriggerForegroundService : Service() {
             loadRoutes = { pathingRouteStore.readRoutes() },
             vision = phoneHud ?: UnavailablePathingVision,
             bigMap = phoneHud ?: UnavailableBigMapUi,
-            touch = PassthroughTouchClient(overlayController),
+            touch = touch,
+            touchMode = touchMode,
             onProgress = { overlayController.updateProgress(it) },
             requestRecovery = { BuildConfig.DEBUG && debugRecoveryRequested.compareAndSet(true, false) },
         )
@@ -160,6 +228,7 @@ class TriggerForegroundService : Service() {
             fix = { check -> when (check.action) {
                 PathingPreflight.Action.Accessibility -> InputAccessibilityService.ensureEnabled(this)
                 PathingPreflight.Action.ScreenShare -> settingsRepository.setScreenShareEnabled(true)
+                PathingPreflight.Action.Shizuku -> AutoClickSetup.open(this, TouchMode.Shizuku)
                 null -> Unit
             } },
             isRouteRunning = { pathingController.isRouteRunning() },
@@ -168,6 +237,10 @@ class TriggerForegroundService : Service() {
         )
         overlayController.onPathingStart = {
             if (!pathingRouteStore.hasSelection()) { pathingWindow.show(); true } else {
+                // 前台判断只看使用情况访问；没授权时「原神切后台自动停」这条保护不会生效，提前说明。
+                if (!InputAccessibilityService.hasUsageAccess(this)) {
+                    overlayController.log("未授予使用情况访问权限：原神切到后台时不会自动停止路线")
+                }
                 val check = pathingController.preflight()
                 if (check.ready) { pathingController.startRoute(); true }
                 else { overlayController.setPathingStatus(check.reason!!); false }
@@ -177,13 +250,35 @@ class TriggerForegroundService : Service() {
         overlayController.onPathingStop = { pathingController.stop() }
     }
 
+    /**
+     * Shizuku 的兜底：binder 死亡后注入通道已断，先清空本地触点表并恢复悬浮窗的触摸拦截。
+     *
+     * 用户拒绝授权时**不再自动把触控模式退回无障碍**：模式由用户自己选，未授权时状态行显示
+     * 「未连接，点击前往配置」，前置检查会给出「Shizuku 未授权」，不会悄悄换掉用户的设置。
+     *
+     * 注册放在 `onCreate` 里按模式做，不依赖 [initializePathing]，story 变体同样有兜底。
+     */
+    private fun registerShizukuListeners() {
+        val death: () -> Unit = {
+            releaseAllTouches()
+            overlayController.log("Shizuku 连接已断开，已释放触点")
+        }
+        ShizukuInputManager.addBinderListener(death)
+        shizukuDeathListener = death
+    }
+
+    /** 释放所有可能按住触点的客户端；story 变体只有独立客户端。 */
+    private fun releaseAllTouches() {
+        pathingTouch?.releaseAll()
+        standaloneTouchInstance?.releaseAll()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
                 startInForeground(sharing = captureController.isRunning())
                 overlayController.show()
                 refreshPathingPanel()
-                InputAccessibilityService.promptIfDisconnected(applicationContext)
             }
             ACTION_PATHING_ROUTE -> refreshPathingPanel()
             ACTION_DEBUG_READOUT -> if (BuildConfig.DEBUG && BuildConfig.PATHING_ENABLED) {
@@ -252,8 +347,8 @@ class TriggerForegroundService : Service() {
                         // 调试入口可能绕过开关；开始捕获后补写开关，监听器此时只会启动引擎。
                         settingsRepository.setScreenShareEnabled(true)
                     }
+                    if (::actionController.isInitialized) actionController.resume()
                     engine.start()
-                    InputAccessibilityService.ensureEnabled(applicationContext)
                     Log.d(TAG, "capture started running=${captureController.isRunning()}")
                 } else {
                     settingsRepository.setScreenShareEnabled(false)
@@ -279,23 +374,29 @@ class TriggerForegroundService : Service() {
     private fun shutdown() {
         if (shutDown) return
         shutDown = true
-        InputAccessibilityService.cancelRecoverCheck()
+        running = false
+        // 先摘掉前台通知：dataSync 前台服务被 stopService 后必须在系统时限内停止，
+        // 放在清理流程最后会被后面的停止动作拖超时，系统会直接杀掉进程。
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        shizukuDeathListener?.let { ShizukuInputManager.removeBinderListener(it) }
+        shizukuDeathListener = null
         genshinLaunchMonitor.stop()
         if (::pathingController.isInitialized) {
             pathingController.stop()
         }
         if (::pathingWindow.isInitialized) pathingWindow.release()
         engine.release()
+        if (::actionController.isInitialized) actionController.close()
         captureController.stop()
         overlayController.hide()
-        stopForeground(STOP_FOREGROUND_REMOVE)
     }
-
     private fun stopScreenShare() {
         requestingCapturePermission = false
         if (::pathingController.isInitialized) {
             pathingController.stop()
         }
+        // 先停自动点击：注入队列里可能还排着点击，共享停了就不该再落到游戏画面上。
+        if (::actionController.isInitialized) actionController.pause()
         engine.stop()
         captureController.stop()
         if (!shutDown) {
@@ -433,6 +534,17 @@ class TriggerForegroundService : Service() {
         const val ACTION_CAPTURE_RESULT = "com.bettergi.pocket.action.CAPTURE_RESULT"
         const val ACTION_CAPTURE_DENIED = "com.bettergi.pocket.action.CAPTURE_DENIED"
         const val ACTION_PATHING_ROUTE = "com.bettergi.pocket.action.PATHING_ROUTE"
+
+        /** 助手是否已启动；引导页与悬浮球 GUI 用它显示状态。 */
+        @Volatile
+        private var running = false
+
+        /** 当前服务实例实际使用的自动点击模式；与设置不一致说明需要重启才生效。 */
+        @Volatile
+        var activeTouchMode: TouchMode = TouchMode.Accessibility
+            private set
+
+        fun isRunning(): Boolean = running
 
         /** 仅 Debug：ADB 广播直接启动坐标显示/停止，便于真机回归。 */
         const val ACTION_DEBUG_READOUT = "com.bettergi.pocket.debug.PATHING_READOUT"

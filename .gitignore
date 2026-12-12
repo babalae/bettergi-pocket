@@ -33,3 +33,6 @@ tmp-opencv-desktop.jar
 /.ci/
 # 本机同步资源时生成的校验清单，含本地路径与生成时间
 /app/src/main/assets/pathing/MANIFEST.txt
+
+#fork作者改成了自己的目录，不入库
+sync-pathing-assets copy.ps1

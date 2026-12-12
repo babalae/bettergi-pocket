@@ -8,6 +8,7 @@ import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.PixelFormat
@@ -51,8 +52,12 @@ import com.bettergi.pocket.feature.autopick.AutoPickFeature
 import com.bettergi.pocket.feature.autoskip.AutoSkipEvents
 import com.bettergi.pocket.genshin.GenshinLaunchResult
 import com.bettergi.pocket.genshin.GenshinLauncher
-import com.bettergi.pocket.input.AccessibilityServiceHealth
+import com.bettergi.pocket.input.AutoClickSetup
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.input.ShizukuInputManager
+import com.bettergi.pocket.pathing.input.TouchModeStore
+import com.bettergi.pocket.service.AssistantRestart
+import com.bettergi.pocket.service.TriggerForegroundService
 import com.bettergi.pocket.settings.TriggerSettings
 import com.bettergi.pocket.settings.TriggerSettingsRepository
 import java.text.SimpleDateFormat
@@ -169,6 +174,8 @@ class OverlayWindowController(
         refreshStatus()
     }
     private var a11yReceiverRegistered = false
+    private var shizukuListenerRegistered = false
+    private var modeListenerRegistered = false
     private val a11yReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             refreshStatus()
@@ -202,9 +209,10 @@ class OverlayWindowController(
         statusDot = root.findViewById(R.id.overlay_status_dot)
         statusText = root.findViewById<TextView>(R.id.overlay_status_text).also { text ->
             text.setOnClickListener {
-                if (InputAccessibilityService.health(themedContext) != AccessibilityServiceHealth.State.CONNECTED)
-                    InputAccessibilityService.ensureEnabled(themedContext)
-                else if (routeRunning || readoutRunning) expandStatusBar()
+                when {
+                    !touchConnected() -> AutoClickSetup.open(themedContext, TouchModeStore.get(context))
+                    routeRunning || readoutRunning -> expandStatusBar()
+                }
             }
         }
         chatBadge = root.findViewById(R.id.overlay_chat_badge)
@@ -251,9 +259,12 @@ class OverlayWindowController(
         root.findViewById<View>(R.id.overlay_bilibili).setOnClickListener { openBilibiliSpace() }
         root.findViewById<View>(R.id.overlay_exit).setOnClickListener { exitAssistant() }
         root.findViewById<TextView>(R.id.overlay_warning_action).setOnClickListener {
-            if (InputAccessibilityService.health(themedContext) != AccessibilityServiceHealth.State.CONNECTED)
-                InputAccessibilityService.ensureEnabled(themedContext)
-            else { captureInterrupted = false; settingsRepository.setScreenShareEnabled(true) }
+            // 「去配置」按当前模式引导；「重启」复用引导页的重启逻辑；否则是屏幕共享被中断后的重试。
+            when {
+                isConfigNeeded() -> AutoClickSetup.open(themedContext, TouchModeStore.get(context))
+                isRestartNeeded() -> AssistantRestart.restart(themedContext)
+                else -> { captureInterrupted = false; settingsRepository.setScreenShareEnabled(true) }
+            }
         }
         switchEnabled?.contentDescription = "共享屏幕"
         switchEnabled?.setOnCheckedChangeListener { _, checked ->
@@ -265,8 +276,9 @@ class OverlayWindowController(
             if (!updatingUi) {
                 if (!settingsRepository.get().screenShareEnabled) { hintNeedShare(); updatingUi = true
                     switchAutoSkip?.isChecked = settingsRepository.get().autoSkipEnabled; updatingUi = false }
-                else { settingsRepository.setAutoSkipEnabled(checked); BaiduAnalytics.event("auto_skip_toggle", checked.toString())
-                    if (checked) InputAccessibilityService.ensureEnabled(themedContext, "请开启无障碍权限，才能模拟点击对话选项") }
+                // 只切换开关，不跳无障碍设置：Shizuku 模式下点击通道本来就不需要无障碍服务，
+                // 通道没连上时由状态行和警告条的「需要配置」提示，跳转只由用户点按钮触发。
+                else { settingsRepository.setAutoSkipEnabled(checked); BaiduAnalytics.event("auto_skip_toggle", checked.toString()) }
             }
         }
         rowAutoSkip?.setOnClickListener { if (!settingsRepository.get().screenShareEnabled) hintNeedShare() else switchAutoSkip?.toggle() }
@@ -277,7 +289,6 @@ class OverlayWindowController(
         autoLaunchChip?.setOnClickListener { settingsRepository.setAutoLaunchGenshinEnabled(!settingsRepository.get().autoLaunchGenshinEnabled) }
         switchAutoPick?.setOnCheckedChangeListener { _, checked -> if (!updatingUi) {
             settingsRepository.setAutoPickEnabled(checked); BaiduAnalytics.event("auto_pick_toggle", checked.toString())
-            if (checked) InputAccessibilityService.ensureEnabled(themedContext, "请开启无障碍权限，才能模拟点击拾取")
         } }
         OverlayUi.leadingIcon(quickSkipChip!!, R.drawable.ic_ui_fast_forward, size = 14)
         OverlayUi.leadingIcon(autoLaunchChip!!, R.drawable.ic_ui_autorenew, size = 14)
@@ -294,6 +305,8 @@ class OverlayWindowController(
         val mode = prefs.getInt(KEY_STATUS_MODE, if (prefs.getBoolean(KEY_LOG_VISIBLE, false)) 2 else 0)
         logExpanded = mode == 2; setLogWindowVisible(mode != 0, persist = false)
         settingsRepository.addListener(settingsListener); startScreenWatch(); a11yWarningReady = false; registerA11yReceiver()
+        registerShizukuListener()
+        registerModeListener()
         mainHandler.postDelayed(refreshA11ySoon, 400); mainHandler.postDelayed(refreshA11yLater, 2000)
         root.post { resizePanel(); rememberScreen(); clampToScreen(lp); if (!expanded) snapToEdge(lp, false); scheduleIdleFade() }
         refreshPathingAction()
@@ -407,6 +420,8 @@ class OverlayWindowController(
         BaiduAnalytics.pageEnd(BaiduAnalytics.PAGE_OVERLAY_PANEL)
         stopScreenWatch()
         unregisterA11yReceiver()
+        unregisterShizukuListener()
+        unregisterModeListener()
         mainHandler.removeCallbacks(idleFadeRunnable)
         mainHandler.removeCallbacks(clearTalkingRunnable)
         mainHandler.removeCallbacks(statusTick)
@@ -780,6 +795,18 @@ class OverlayWindowController(
 
     private fun isTalking(): Boolean = System.currentTimeMillis() < talkingUntilMs
 
+    /** 当前自动点击模式（无障碍 / Shizuku）是否已经连上注入通道。 */
+    private fun touchConnected(): Boolean =
+        AutoClickSetup.isConnected(themedContext, TouchModeStore.get(context))
+
+    /** 自动点击通道没连上，需要先去配置。 */
+    private fun isConfigNeeded(): Boolean = !touchConnected()
+
+    /** 模式和当前助手实例实际使用的模式不一致，需要重启。 */
+    private fun isRestartNeeded(): Boolean =
+        TriggerForegroundService.isRunning() &&
+            TriggerForegroundService.activeTouchMode != TouchModeStore.get(context)
+
     private fun registerA11yReceiver() {
         if (a11yReceiverRegistered) return
         ContextCompat.registerReceiver(
@@ -800,14 +827,48 @@ class OverlayWindowController(
         a11yReceiverRegistered = false
     }
 
+    /** 模式选 Shizuku 时，连接/授权变化要立刻刷新状态，否则提示要等下一次事件才消失。 */
+    private val shizukuStateListener: () -> Unit = { mainHandler.post { refreshStatus() } }
+
+    private fun registerShizukuListener() {
+        if (shizukuListenerRegistered) return
+        shizukuListenerRegistered = true
+        ShizukuInputManager.addStateListener(shizukuStateListener)
+    }
+
+    private fun unregisterShizukuListener() {
+        if (!shizukuListenerRegistered) return
+        shizukuListenerRegistered = false
+        ShizukuInputManager.removeStateListener(shizukuStateListener)
+    }
+
+    /** 自动点击模式在引导页改掉后，悬浮球里的状态和提示要立刻跟着变。 */
+    private val modeChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == TouchModeStore.KEY_TOUCH_MODE) mainHandler.post { refreshStatus() }
+    }
+
+    private fun registerModeListener() {
+        if (modeListenerRegistered) return
+        modeListenerRegistered = true
+        context.getSharedPreferences(TouchModeStore.PREFS_NAME, Context.MODE_PRIVATE)
+            .registerOnSharedPreferenceChangeListener(modeChangeListener)
+    }
+
+    private fun unregisterModeListener() {
+        if (!modeListenerRegistered) return
+        modeListenerRegistered = false
+        context.getSharedPreferences(TouchModeStore.PREFS_NAME, Context.MODE_PRIVATE)
+            .unregisterOnSharedPreferenceChangeListener(modeChangeListener)
+    }
+
     private fun refreshStatus() {
         val enabled = settingsRepository.get().screenShareEnabled
         val talking = isTalking()
-        val a11yHealth = InputAccessibilityService.health(themedContext)
-        val a11yDisconnected = a11yWarningReady && a11yHealth == AccessibilityServiceHealth.State.DISCONNECTED
-        val a11yUnavailable = a11yWarningReady && a11yHealth != AccessibilityServiceHealth.State.CONNECTED
+        // 配置未完成（自动点击通道没连上）优先于「需要重启」，与引导页一致。
+        val configNeeded = a11yWarningReady && isConfigNeeded()
+        val restartNeeded = a11yWarningReady && isRestartNeeded()
         val colorRes = when {
-            a11yDisconnected -> R.color.overlay_status_warn
+            configNeeded || restartNeeded -> R.color.overlay_status_warn
             talking -> R.color.overlay_status_on
             enabled -> R.color.overlay_status_on
             else -> R.color.overlay_status_off
@@ -818,7 +879,8 @@ class OverlayWindowController(
                 DrawableCompat.setTint(DrawableCompat.wrap(drawable).mutate(), color)
             }
         statusText?.text = when {
-            a11yUnavailable -> "无障碍异常"
+            configNeeded -> "需要配置"
+            restartNeeded -> "需要重启"
             routeRunning -> progress?.let { "路线 ${it.index}/${it.total}" } ?: "路线执行中"
             readoutRunning -> "坐标显示中"
             talking -> "对话中"
@@ -826,13 +888,38 @@ class OverlayWindowController(
             else -> "未共享"
         }
         statusText?.setTextColor(ContextCompat.getColor(themedContext, when {
-            a11yUnavailable -> R.color.pocket_warning
+            configNeeded || restartNeeded -> R.color.pocket_warning
             routeRunning || readoutRunning -> R.color.pocket_primary
             talking || enabled -> R.color.pocket_success
             else -> R.color.pocket_text_secondary
         }))
-        rootView?.findViewById<View>(R.id.overlay_warning)?.visibility = if (a11yUnavailable || captureInterrupted) View.VISIBLE else View.GONE
-        rootView?.findViewById<TextView>(R.id.overlay_warning_text)?.text = if (a11yUnavailable) "无障碍未连接" else "屏幕共享被中断"
+        rootView?.findViewById<View>(R.id.overlay_warning)?.visibility =
+            if (configNeeded || restartNeeded || captureInterrupted) View.VISIBLE else View.GONE
+        rootView?.findViewById<TextView>(R.id.overlay_warning_text)?.text = when {
+            configNeeded -> "游戏助手需要配置"
+            restartNeeded -> "游戏助手需要重启"
+            else -> "屏幕共享被中断"
+        }
+        val action = rootView?.findViewById<TextView>(R.id.overlay_warning_action)
+        if (action != null) {
+            action.text = when {
+                configNeeded -> "去配置"
+                restartNeeded -> "重启"
+                else -> "去开启"
+            }
+            // 「重启」按钮和引导页一样带圆圈箭头图标。
+            val icon = if (restartNeeded) {
+                ContextCompat.getDrawable(themedContext, R.drawable.ic_ui_autorenew)?.let { drawable ->
+                    val tinted = DrawableCompat.wrap(drawable).mutate()
+                    DrawableCompat.setTint(tinted, ContextCompat.getColor(themedContext, R.color.pocket_primary))
+                    tinted
+                }
+            } else {
+                null
+            }
+            action.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null)
+            action.compoundDrawablePadding = (ICON_LABEL_GAP_DP * themedContext.resources.displayMetrics.density).toInt()
+        }
         refreshLogTitle()
         if (expanded) resizePanel()
         val badge = chatBadge
@@ -1264,6 +1351,8 @@ class OverlayWindowController(
     private companion object {
         private const val TAG = "BetterGI.Pathing"
         private const val PREFS_NAME = "overlay_window"
+        /** 状态条按钮「重启」文字与箭头图标的间距。 */
+        private const val ICON_LABEL_GAP_DP = 4
         private const val KEY_X = "x"
         private const val KEY_Y = "y"
         private const val KEY_LOG_X = "log_x"
