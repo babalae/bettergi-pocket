@@ -1,5 +1,6 @@
 package com.bettergi.pocket.pathing.settings
 
+import com.bettergi.pocket.pathing.input.TouchMode
 import com.bettergi.pocket.pathing.map.MapMatchingMethod
 
 /**
@@ -18,6 +19,8 @@ data class PathingSettings(
     /** 未配置元素列表时自动使用对应元素的能力配置；显式空列表表示禁用。 */
     val elementAvatars: Map<String, List<String>> = emptyMap(),
     val useGadgetEnabled: Boolean = useGadgetIntervalMs > 0,
+    /** 触控注入方式；Shizuku 模式不需要无障碍服务，但要求 Shizuku 已运行且已授权。 */
+    val touchMode: TouchMode = TouchMode.Accessibility,
 ) {
     init {
         require(useGadgetIntervalMs >= 0) { "自动按 Z 间隔不能为负" }

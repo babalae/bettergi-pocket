@@ -25,6 +25,8 @@
         <package android:name="com.bilibili.app.in" />
         <package android:name="tv.danmaku.bilibilihd" />
         <package android:name="com.bilibili.app.blue" />
+        <!-- Shizuku 触控模式需要按包名检测安装状态并启动 Shizuku 应用。 -->
+        <package android:name="moe.shizuku.privileged.api" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="bilibili" />
@@ -105,6 +107,20 @@
             android:authorities="${applicationId}.a11y"
             android:exported="false"
             android:process=":a11y" />
+
+        <!--
+            Shizuku 官方集成要求：Shizuku 服务通过该 provider 把 binder 交给主进程，
+            没有它 Shizuku.pingBinder() 永远为 false。设计文档把它标为可选，
+            但只有声明后权限弹窗与 binder 回调才会真正工作。
+            android:permission 用签名权限保护，普通应用无法访问该 provider。
+        -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 
 </manifest>

@@ -2,6 +2,7 @@ package com.bettergi.pocket.pathing
 
 import android.os.Build
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.input.ShizukuInputManager
 import com.bettergi.pocket.pathing.executor.LocationReadout
 import com.bettergi.pocket.pathing.executor.LocationReadoutChecks
 import com.bettergi.pocket.pathing.executor.PathExecutor
@@ -11,6 +12,7 @@ import com.bettergi.pocket.pathing.executor.RouteBatchRunner
 import com.bettergi.pocket.pathing.input.AccessibilityTouchClient
 import com.bettergi.pocket.pathing.input.GameInput
 import com.bettergi.pocket.pathing.input.TouchClient
+import com.bettergi.pocket.pathing.input.TouchMode
 import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
 import com.bettergi.pocket.pathing.settings.PathingRouteSource
@@ -40,6 +42,8 @@ class PathingController(
     private val pathingSettings: () -> PathingSettings = { PathingSettings() },
     private val loadRoutes: () -> List<PathingRouteSource> = { emptyList() },
     private val touch: TouchClient = AccessibilityTouchClient,
+    /** 构造时读取一次；切模式需要重建 controller（服务重启）。 */
+    private val touchMode: TouchMode = TouchMode.Accessibility,
     private val vision: PathingVision = UnavailablePathingVision,
     private val bigMap: BigMapUi = UnavailableBigMapUi,
     private val partyAssets: android.content.res.AssetManager? = null,
@@ -193,7 +197,7 @@ class PathingController(
         fun refused(reason: String, action: PathingPreflight.Action? = null) =
             RoutePrerequisites(PathingPreflight(reason, action))
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return refused("地图追踪需要 Android 8.0 以上")
-        if (!InputAccessibilityService.isConnected()) return refused("无障碍未连接", PathingPreflight.Action.Accessibility)
+        touchRefusal()?.let { return RoutePrerequisites(it) }
         val size = captureSize() ?: return refused(LocationReadoutChecks.NEED_CAPTURE, PathingPreflight.Action.ScreenShare)
         if (genshinInForeground() == false) return refused(LocationReadoutChecks.GENSHIN_BACKGROUND)
         val layout = try { loadLayout() } catch (e: Exception) {
@@ -327,12 +331,32 @@ class PathingController(
         }
     }
 
-    /** 设计第 6 节的停止来源：屏幕共享停止、无障碍断开、原神离开前台。 */
+    /** 设计第 6 节的停止来源：屏幕共享停止、触控通道断开、原神离开前台。 */
     private fun routeStopReason(): String? = when {
         !frames.isCapturing() -> "屏幕共享已停止"
-        !InputAccessibilityService.isConnected() -> "无障碍已断开"
+        // Shizuku 模式不再要求无障碍服务，只看当前注入通道是否还活着。
+        touchMode == TouchMode.Accessibility && !InputAccessibilityService.isConnected() -> "无障碍已断开"
+        touchMode == TouchMode.Shizuku && !ShizukuInputManager.isReady() -> "Shizuku 已断开"
         genshinInForeground() == false -> LocationReadoutChecks.GENSHIN_BACKGROUND
         else -> null
+    }
+
+    /**
+     * 触控前置检查。无障碍模式检查无障碍服务；Shizuku 模式检查 Shizuku 的安装、运行与授权状态，
+     * 并跳过无障碍检查（设计文档 5.3）。
+     */
+    private fun touchRefusal(): PathingPreflight? = when (touchMode) {
+        TouchMode.Accessibility -> if (InputAccessibilityService.isConnected()) null
+            else PathingPreflight("无障碍未连接", PathingPreflight.Action.Accessibility)
+        TouchMode.Shizuku -> when (ShizukuInputManager.state()) {
+            ShizukuInputManager.State.READY -> null
+            ShizukuInputManager.State.NOT_INSTALLED ->
+                PathingPreflight("未安装 Shizuku", PathingPreflight.Action.Shizuku)
+            ShizukuInputManager.State.NOT_RUNNING ->
+                PathingPreflight("Shizuku 未运行", PathingPreflight.Action.Shizuku)
+            ShizukuInputManager.State.NO_PERMISSION ->
+                PathingPreflight("Shizuku 未授权", PathingPreflight.Action.Shizuku)
+        }
     }
 
     private fun missingCalibration(layout: PathingLayout): List<String> {

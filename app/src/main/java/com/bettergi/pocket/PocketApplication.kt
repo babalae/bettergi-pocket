@@ -7,6 +7,7 @@ import android.os.Process
 import android.util.Log
 import com.bettergi.pocket.analytics.BaiduAnalytics
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.input.ShizukuInputManager
 import com.bettergi.pocket.pathing.map.AndroidMapAssetSource
 import com.bettergi.pocket.pathing.map.MapManager
 import com.bettergi.pocket.recognition.ocr.OcrFactory
@@ -17,6 +18,8 @@ class PocketApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         InputAccessibilityService.attach(this)
+        // 触控模式的前置检查与状态行都可能在没有 Activity 的地方读 Shizuku 状态。
+        ShizukuInputManager.attach(this)
         if (currentProcessName() != packageName) return
         // 只准备主进程的统计配置；SDK 在用户授权且进入应用后才启动。
         BaiduAnalytics.prepare(this)

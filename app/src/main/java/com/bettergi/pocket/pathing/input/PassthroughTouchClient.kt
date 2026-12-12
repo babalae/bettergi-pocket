@@ -8,8 +8,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 地图追踪的触控先让开挡住落点的悬浮窗，再把笔画交给无障碍服务。
+ * 地图追踪的触控先让开挡住落点的悬浮窗，再把笔画交给底层 [TouchClient]。
  * 悬浮窗标志只能在主线程改，所以从路线线程进来时会切过去等它改完再派发。
+ *
+ * 只有「让开落点」这一步必须在主线程：`tap`/`swipe`/`pinch` 的底层调用会占用几十到几百毫秒
+ * （Shizuku 模式是同步 sleep 注入），放在路线线程执行，避免卡住悬浮窗的主线程。
  */
 class PassthroughTouchClient(
     private val overlay: OverlayWindowController,
@@ -69,18 +72,18 @@ class PassthroughTouchClient(
                 return false
             }
         }
-        return onMain {
-            val ok = delegate.tap(x, y, durationMs)
-            if (armed) scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
-            ok
-        }
+        // 点按/滑动/捏合可能占住几十到几百毫秒，只在路线线程执行；装饰器只负责让开落点。
+        val ok = delegate.tap(x, y, durationMs)
+        if (armed) scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
+        return ok
     }
 
-    override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = onMain {
-        val armed = overlay.prepareAreaPassthrough(x1, y1, x2, y2)
+    override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
+        var armed = false
+        if (!onMain { armed = overlay.prepareAreaPassthrough(x1, y1, x2, y2); true }) return false
         val ok = delegate.swipe(x1, y1, x2, y2, durationMs)
         if (armed) scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
-        ok
+        return ok
     }
 
     override fun dragBegin(x: Int, y: Int): Boolean = onMain {
@@ -94,26 +97,42 @@ class PassthroughTouchClient(
         ok
     }
 
-    override fun pinch(centerX: Int, centerY: Int, startSpan: Int, endSpan: Int, durationMs: Long): Boolean = onMain {
+    override fun pinch(centerX: Int, centerY: Int, startSpan: Int, endSpan: Int, durationMs: Long): Boolean {
         val radius = (maxOf(startSpan, endSpan) + 1) / 2
-        val armed = overlay.prepareAreaPassthrough(centerX - radius, centerY, centerX + radius, centerY)
+        var armed = false
+        val prepared = onMain {
+            armed = overlay.prepareAreaPassthrough(centerX - radius, centerY, centerX + radius, centerY)
+            true
+        }
+        if (!prepared) return false
         val ok = delegate.pinch(centerX, centerY, startSpan, endSpan, durationMs)
         if (armed) scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
-        ok
+        return ok
     }
 
-    override fun dragStep(x: Int, y: Int, durationMs: Long): Boolean = onMain {
-        if (!dragArmed && overlay.prepareAreaPassthrough(lastDragX, lastDragY, x, y)) {
-            dragArmed = true
-        }
-        lastDragX = x
-        lastDragY = y
+    override fun dragStep(x: Int, y: Int, durationMs: Long): Boolean {
+        // 让开落点仍在主线程维护；底层拖动会按帧送 MOVE（Shizuku 模式约 20ms/帧），
+        // 放到路线线程执行，否则主线程被占住，点按等待让开落点会超时。
+        if (!onMain {
+                if (!dragArmed && overlay.prepareAreaPassthrough(lastDragX, lastDragY, x, y)) {
+                    dragArmed = true
+                }
+                lastDragX = x
+                lastDragY = y
+                true
+            }
+        ) return false
         val ok = delegate.dragStep(x, y, durationMs)
-        if (!ok && dragArmed) {
-            dragArmed = false
-            overlay.restoreClickPassthrough()
+        if (!ok) {
+            onMain {
+                if (dragArmed) {
+                    dragArmed = false
+                    overlay.restoreClickPassthrough()
+                }
+                true
+            }
         }
-        ok
+        return ok
     }
 
     override fun dragEnd(): Boolean = onMain {
@@ -163,10 +182,15 @@ class PassthroughTouchClient(
 
     private fun scheduleRestore(delayMs: Long) {
         if (delayMs <= 0L) {
-            overlay.restoreClickPassthrough()
+            postOnMain { overlay.restoreClickPassthrough() }
         } else {
             main.postDelayed({ overlay.restoreClickPassthrough() }, delayMs)
         }
+    }
+
+    /** 悬浮窗标志只能在主线程改；点按/滑动/捏合可能从路线线程调用到这里。 */
+    private fun postOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == main.looper) block() else main.post(block)
     }
 
     private fun onMain(block: () -> Boolean): Boolean {
