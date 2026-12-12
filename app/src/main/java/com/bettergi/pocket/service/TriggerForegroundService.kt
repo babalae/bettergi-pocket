@@ -72,21 +72,26 @@ class TriggerForegroundService : Service() {
 
     /**
      * story 变体（`PATHING_ENABLED=false`）没有地图追踪，自动点击需要自己的注入客户端。
-     * 此时不存在与地图追踪抢触点流的可能，单独一份即可。
+     * 此时不存在与地图追踪抢触点流的可能，单独一份即可；懒创建，用不到就不建。
      */
-    private val standaloneTouch: TouchClient by lazy {
-        PassthroughTouchClient(
-            overlayController,
-            ShizukuTouchClient(
-                screenWidth = { resources.displayMetrics.widthPixels },
-                screenHeight = { resources.displayMetrics.heightPixels },
-            ),
-        )
+    @Volatile
+    private var standaloneTouchInstance: TouchClient? = null
+
+    private fun standaloneTouch(): TouchClient {
+        standaloneTouchInstance?.let { return it }
+        return synchronized(this) {
+            standaloneTouchInstance ?: PassthroughTouchClient(
+                overlayController,
+                ShizukuTouchClient(
+                    screenWidth = { resources.displayMetrics.widthPixels },
+                    screenHeight = { resources.displayMetrics.heightPixels },
+                ),
+            ).also { standaloneTouchInstance = it }
+        }
     }
 
     /** Shizuku 监听要在服务销毁时摘掉，否则静态回调会一直持有这个服务实例。 */
     private var shizukuDeathListener: (() -> Unit)? = null
-    private var shizukuPermissionListener: ((Int, Boolean) -> Unit)? = null
 
     @Volatile
     private var requestingCapturePermission = false
@@ -145,7 +150,7 @@ class TriggerForegroundService : Service() {
         actionController = when (activeTouchMode) {
             TouchMode.Accessibility -> AccessibilityAutomationController(overlayController)
             TouchMode.Shizuku -> ShizukuAutomationController { x, y, ms ->
-                (pathingTouch ?: standaloneTouch).tap(x, y, ms)
+                (pathingTouch ?: standaloneTouch()).tap(x, y, ms)
             }
         }
         engine = TriggerEngine(
@@ -158,6 +163,8 @@ class TriggerForegroundService : Service() {
             actionController = actionController,
         )
         if (BuildConfig.PATHING_ENABLED) initializePathing()
+        // Shizuku 兜底与地图追踪无关：story 变体也要注册（binder 死亡释放触点、拒绝授权回退模式）。
+        if (activeTouchMode == TouchMode.Shizuku) registerShizukuListeners()
         settingsRepository.addListener(settingsListener)
         genshinLaunchMonitor.start()
         running = true
@@ -181,7 +188,6 @@ class TriggerForegroundService : Service() {
             },
         )
         pathingTouch = touch
-        registerShizukuListeners(touch)
         pathingController = PathingController(
             frames = ScreenCaptureFrameSource(captureController),
             partyAssets = applicationContext.assets,
@@ -242,31 +248,26 @@ class TriggerForegroundService : Service() {
     }
 
     /**
-     * Shizuku 的两条兜底（设计文档 4.3、6.3）：
-     * - binder 死亡后注入通道已断，先清空本地触点表并恢复悬浮窗的触摸拦截；
-     * - 用户拒绝授权时把触控模式退回无障碍，避免下次执行直接失败。
+     * Shizuku 的兜底：binder 死亡后注入通道已断，先清空本地触点表并恢复悬浮窗的触摸拦截。
+     *
+     * 用户拒绝授权时**不再自动把触控模式退回无障碍**：模式由用户自己选，未授权时状态行显示
+     * 「未连接，点击前往配置」，前置检查会给出「Shizuku 未授权」，不会悄悄换掉用户的设置。
+     *
+     * 注册放在 `onCreate` 里按模式做，不依赖 [initializePathing]，story 变体同样有兜底。
      */
-    private fun registerShizukuListeners(touch: PassthroughTouchClient) {
+    private fun registerShizukuListeners() {
         val death: () -> Unit = {
-            touch.releaseAll()
+            releaseAllTouches()
             overlayController.log("Shizuku 连接已断开，已释放触点")
         }
         ShizukuInputManager.addBinderListener(death)
         shizukuDeathListener = death
-        val permission: (Int, Boolean) -> Unit = { requestCode, granted ->
-            if (requestCode == ShizukuInputManager.PERMISSION_REQUEST_CODE && !granted &&
-                pathingSettingsRepository.get().touchMode == TouchMode.Shizuku
-            ) {
-                pathingSettingsRepository.update { it.copy(touchMode = TouchMode.Accessibility) }
-                Toast.makeText(
-                    applicationContext,
-                    "未获得 Shizuku 授权，触控模式已回到无障碍",
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
-        ShizukuInputManager.addPermissionResultListener(permission)
-        shizukuPermissionListener = permission
+    }
+
+    /** 释放所有可能按住触点的客户端；story 变体只有独立客户端。 */
+    private fun releaseAllTouches() {
+        pathingTouch?.releaseAll()
+        standaloneTouchInstance?.releaseAll()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -375,8 +376,6 @@ class TriggerForegroundService : Service() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         shizukuDeathListener?.let { ShizukuInputManager.removeBinderListener(it) }
         shizukuDeathListener = null
-        shizukuPermissionListener?.let { ShizukuInputManager.removePermissionResultListener(it) }
-        shizukuPermissionListener = null
         genshinLaunchMonitor.stop()
         if (::pathingController.isInitialized) {
             pathingController.stop()

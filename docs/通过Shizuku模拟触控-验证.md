@@ -42,7 +42,7 @@
 - 执行前置检查 `PathingController.preflight()`：Shizuku 模式要求 `ShizukuInputManager.isReady()`，否则给出「未安装 Shizuku / Shizuku 未运行 / Shizuku 未授权」并带 `PathingPreflight.Action.Shizuku`，界面据此显示「去开启」。
 - 前台判断只看使用情况访问（`UsageStats`），不再要求无障碍连接：`isGenshinInForeground()` 在 Shizuku 模式下同样有效，自动启动原神与路线前置检查都不会因为没开无障碍而失效；没授「使用情况访问」时返回 `null`，调用方按「未知」放行。
 - 悬浮窗把触摸交给游戏：`PassthroughTouchClient` 在点击/拖动落点靠近悬浮窗时临时打开穿透，结束后恢复；`dragStep` 的让开落点仍在主线程维护，底层注入放到路线线程（避免按帧 sleep 占住 UI 线程）。
-- 兜底：binder 死亡 → 清空触点并恢复悬浮窗拦截；用户拒绝授权 → 触控模式退回无障碍并 toast 提示。
+- 兜底：binder 死亡 → 清空触点并恢复悬浮窗拦截；用户拒绝授权时**保持所选模式不变**，只把状态行显示成「未连接，点击前往配置」、前置检查提示「Shizuku 未授权」，不自动换掉用户的设置。
 
 ## 3. 调试过程
 
@@ -100,7 +100,8 @@ ColorOS 的 `logcat` 主环形缓冲区只有 **128 KiB**，几秒就被系统�
 | 问题 | 处理 |
 | --- | --- |
 | 自动剧情/拾取在 Shizuku 模式静默失效（`actionController` 写死无障碍） | `TriggerEngine` 的 `actionController` 按模式选择；Shizuku 模式复用地图追踪的 `PassthroughTouchClient`，保证一条触点流 |
-| **story 变体（无地图追踪）下 Shizuku 自动点击仍然失效** | `pathingTouch` 只在 `initializePathing()` 里赋值，被 `PATHING_ENABLED` 包住。新增 `standaloneTouch`（`by lazy` 的 `PassthroughTouchClient`），故事包用自己的一份注入客户端；有地图追踪时仍复用同一客户端 |
+| **story 变体（无地图追踪）下 Shizuku 自动点击仍然失效** | `pathingTouch` 只在 `initializePathing()` 里赋值，被 `PATHING_ENABLED` 包住。新增 `standaloneTouch()`（懒创建的 `PassthroughTouchClient`），故事包用自己的一份注入客户端；有地图追踪时仍复用同一客户端 |
+| **story 变体没有注册 Shizuku 兜底监听** | `registerShizukuListeners()` 从 `initializePathing()` 移到 `onCreate`，`activeTouchMode == Shizuku` 时注册；binder 死亡时释放两个客户端（`pathingTouch` 与 `standaloneTouchInstance`） |
 | 前台判断依赖无障碍连接，Shizuku 模式下自动启动原神失效 | `isGenshinInForeground()` 去掉 `isConnected()` 前置判断，只看使用情况访问；未授权仍返回 `null` |
 | Shizuku 模式下没有使用情况访问权限时，「原神切后台自动停」形同虚设 | 新增 `InputAccessibilityService.hasUsageAccess()`；启动路线前检测缺失并写一条日志提示（不阻塞执行、不跳设置页） |
 | `pinch` 右边界条件写错（`centerX + radius < 0f` 恒不成立） | 改为 `centerX + radius >= screenWidth()`；同时补 `centerY` 的上下边界检查；宽高由调用方注入，单测可替换 |

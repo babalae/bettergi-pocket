@@ -60,7 +60,6 @@ object ShizukuInputManager : TouchEventInjector {
     private val lock = Any()
     private val deathCallbacks = CopyOnWriteArrayList<() -> Unit>()
     private val stateCallbacks = CopyOnWriteArrayList<() -> Unit>()
-    private val permissionCallbacks = CopyOnWriteArrayList<(Int, Boolean) -> Unit>()
 
     @Volatile
     private var appContext: Context? = null
@@ -161,15 +160,6 @@ object ShizukuInputManager : TouchEventInjector {
 
     fun removeStateListener(listener: () -> Unit) {
         stateCallbacks -= listener
-    }
-
-    fun addPermissionResultListener(listener: (requestCode: Int, granted: Boolean) -> Unit) {
-        permissionCallbacks += listener
-        ensureListeners()
-    }
-
-    fun removePermissionResultListener(listener: (requestCode: Int, granted: Boolean) -> Unit) {
-        permissionCallbacks -= listener
     }
 
     /** 请求授权；binder 不在时返回 `false`，由调用方引导用户先启动 Shizuku。 */
@@ -360,11 +350,8 @@ object ShizukuInputManager : TouchEventInjector {
                 }
                 notifyState()
             }
-            Shizuku.addRequestPermissionResultListener { requestCode, grantResult ->
-                val granted = grantResult == PackageManager.PERMISSION_GRANTED
-                permissionCallbacks.forEach { it(requestCode, granted) }
-                notifyState()
-            }
+            // 授权结果只用来刷新状态行；触控模式由用户自己选，这里不做任何自动回退。
+            Shizuku.addRequestPermissionResultListener { _, _ -> notifyState() }
         } catch (t: Throwable) {
             listenersRegistered = false
             Log.w(TAG, "无法注册 Shizuku 监听", t)
