@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -137,6 +138,20 @@ class InputAccessibilityService : AccessibilityService() {
             }
             // 游戏窗口经常没有无障碍事件。没有使用情况记录时不要用过期包名把原神判成后台。
             return null
+        }
+
+        /**
+         * 是否已授予「使用情况访问」。前台判断完全依赖它，Shizuku 模式没有无障碍服务时更要先确认。
+         */
+        fun hasUsageAccess(context: Context): Boolean = try {
+            val ops = context.getSystemService(android.app.AppOpsManager::class.java) ?: return false
+            ops.checkOpNoThrow(
+                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                context.packageName,
+            ) == android.app.AppOpsManager.MODE_ALLOWED
+        } catch (_: Throwable) {
+            false
         }
 
         /**

@@ -29,11 +29,13 @@ import kotlin.math.roundToInt
  * @param input 注入通道，单元测试传入记录式假实现
  * @param displayId 目标屏幕；默认屏即可（往游戏所在的虚拟屏注入试过，收益不抵复杂度，已回退）
  * @param screenWidth 屏幕宽度，用于拒绝越界的双指手势
+ * @param screenHeight 屏幕高度，同样用于双指手势的边界检查
  */
 class ShizukuTouchClient(
     private val input: TouchEventInjector = ShizukuInputManager,
     private val displayId: () -> Int = { Display.DEFAULT_DISPLAY },
     private val screenWidth: () -> Int = { Int.MAX_VALUE },
+    private val screenHeight: () -> Int = { Int.MAX_VALUE },
 ) : TouchClient {
     private class Finger(val pointerId: Int, var x: Float, var y: Float)
 
@@ -46,6 +48,9 @@ class ShizukuTouchClient(
     private var downTime = 0L
 
     private var gestureSequence = 0
+
+    /** 上次抬手没送到系统时置位：本地触点表与系统不一致，下一次按下前先整体清掉。 */
+    private var releaseFailed = false
 
     override fun padHold(x: Int, y: Int): Boolean = hold(PAD_ID, x, y)
 
@@ -149,11 +154,12 @@ class ShizukuTouchClient(
         endSpan: Int,
         durationMs: Long,
     ): Boolean {
-        if (startSpan <= 0 || endSpan <= 0 || centerY < 0) return false
+        if (startSpan <= 0 || endSpan <= 0) return false
         val start = startSpan / 2f
         val end = endSpan / 2f
         val radius = maxOf(start, end)
         // 双指要完整落在屏幕内，否则会注入越界坐标。
+        if (centerY < 0 || centerY >= screenHeight()) return false
         if (centerX - radius < 0f || centerX + radius >= screenWidth()) return false
         val leftKey = gestureKey("pinchL")
         val rightKey = gestureKey("pinchR")
@@ -207,6 +213,7 @@ class ShizukuTouchClient(
                 ok = dispatchLocked(TouchAction.Up, 0, listOf(last)) && ok
             }
             if (!ok) Log.w(TAG, "releaseAll 有抬手事件被系统拒绝，已清空本地触点")
+            releaseFailed = !ok
             fingers.clear()
             downTime = 0L
             ok
@@ -218,6 +225,8 @@ class ShizukuTouchClient(
 
     private fun hold(key: String, x: Int, y: Int): Boolean {
         if (x < 0 || y < 0) return false
+        // 上一次抬手失败时本地表和系统可能已经不一致，先整体清一遍再重新按。
+        if (releaseFailed) flushUnreliable()
         val fx = x.toFloat()
         val fy = y.toFloat()
         return synchronized(lock) {
@@ -264,11 +273,19 @@ class ShizukuTouchClient(
                 fingers.remove(key)
                 if (fingers.isEmpty()) downTime = 0L
             } else {
-                // 抬手没送到系统：保留记录，交给下一次 releaseAll 重试，避免产生本地无法追踪的幽灵触点。
-                Log.w(TAG, "抬手失败，保留触点 $key（${ordered.size} 个按住）")
+                // 抬手没送到系统：标记触点表不可信，下一次按下前先整体清掉，避免带着幽灵触点注入。
+                releaseFailed = true
+                Log.w(TAG, "抬手失败，触点表标记为不可信（$key，${ordered.size} 个按住）")
             }
             ok
         }
+    }
+
+    /** 抬手结果不可信时，先尽力清空一次系统侧触点，再把本地表复位。 */
+    private fun flushUnreliable() {
+        val hadFingers = fingers.isNotEmpty()
+        releaseFailed = false
+        if (hadFingers) releaseAll()
     }
 
     private fun moveToOne(key: String, x: Float, y: Float): Boolean = synchronized(lock) {

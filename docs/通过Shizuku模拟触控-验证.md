@@ -91,7 +91,7 @@ ColorOS 的 `logcat` 主环形缓冲区只有 **128 KiB**，几秒就被系统�
 | 点击异常（注入被拒 / 派发失败） | 0 | 0 |
 | `卡死回退未成功` | 3 次 | 3 次（路线自身的卡死回退超时，与本改动无关） |
 
-单元测试：`ShizukuTouchClientTest` 13 项（触点表、多指、插值、拆帧、双指越界、抬手失败重试）、`CameraControlTest` 13 项。
+单元测试：`ShizukuTouchClientTest` 14 项（触点表、多指、插值、拆帧、双指越界、抬手失败重试）、`CameraControlTest` 13 项。
 
 ## 5. 评审后的修正
 
@@ -100,12 +100,15 @@ ColorOS 的 `logcat` 主环形缓冲区只有 **128 KiB**，几秒就被系统�
 | 问题 | 处理 |
 | --- | --- |
 | 自动剧情/拾取在 Shizuku 模式静默失效（`actionController` 写死无障碍） | `TriggerEngine` 的 `actionController` 按模式选择；Shizuku 模式复用地图追踪的 `PassthroughTouchClient`，保证一条触点流 |
+| **story 变体（无地图追踪）下 Shizuku 自动点击仍然失效** | `pathingTouch` 只在 `initializePathing()` 里赋值，被 `PATHING_ENABLED` 包住。新增 `standaloneTouch`（`by lazy` 的 `PassthroughTouchClient`），故事包用自己的一份注入客户端；有地图追踪时仍复用同一客户端 |
 | 前台判断依赖无障碍连接，Shizuku 模式下自动启动原神失效 | `isGenshinInForeground()` 去掉 `isConnected()` 前置判断，只看使用情况访问；未授权仍返回 `null` |
-| `pinch` 右边界条件写错（`centerX + radius < 0f` 恒不成立） | 改为 `centerX + radius >= screenWidth()`，越界直接拒绝；宽度由调用方注入，单测可替换 |
-| `release` 先删触点再派发，失败会留幽灵触点 | 派发成功才删；失败保留记录并记警告，交给下一次 `releaseAll` 重试；`releaseAll` 仍保证清空 |
+| Shizuku 模式下没有使用情况访问权限时，「原神切后台自动停」形同虚设 | 新增 `InputAccessibilityService.hasUsageAccess()`；启动路线前检测缺失并写一条日志提示（不阻塞执行、不跳设置页） |
+| `pinch` 右边界条件写错（`centerX + radius < 0f` 恒不成立） | 改为 `centerX + radius >= screenWidth()`；同时补 `centerY` 的上下边界检查；宽高由调用方注入，单测可替换 |
+| `release` 先删触点再派发，失败会留幽灵触点 | 派发成功才删；失败保留记录并记警告，交给下一次 `releaseAll` 重试；同时把触点表标记为不可信，下一次按下前先整体清一遍再重新开始 |
 | `installedOnce` 缓存导致卸载 Shizuku 后状态误报 | 去掉缓存，每次查 PackageManager |
 | 引导页 `assistantStarted` 不复位、视图只 inflate 一次 | 每次创建都 `buildGuide()` 重新 inflate + 绑定；观察到「运行过又停了」时复位自动拉起标记 |
 | `ShizukuInputManager.attach` 在所有进程调用，但 provider 只注册在主进程 | 移到主进程判断之后 |
+| 自动点击从异步变同步，会阻塞识别线程 | `ShizukuAutomationController` 自带 `HandlerThread` 串行执行点击，服务销毁时 `close()` |
 
 ## 6. 已知限制
 

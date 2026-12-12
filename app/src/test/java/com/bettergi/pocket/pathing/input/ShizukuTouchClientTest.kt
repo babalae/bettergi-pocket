@@ -224,13 +224,32 @@ class ShizukuTouchClientTest {
     }
 
     @Test
+    fun `next press after a failed release resets the pointer table`() {
+        val injector = RecordingInjector()
+        val client = newClient(injector)
+        client.padHold(10, 10)
+        injector.accept = false
+        assertFalse(client.padRelease())
+
+        // 触点表不可信时，下一次按下先整体清一遍，再从 pointerId 0 重新开始。
+        injector.accept = true
+        injector.frames.clear()
+        assertTrue(client.padHold(20, 20))
+        assertEquals(TouchAction.Down, injector.last().action)
+        assertEquals(0, injector.last().pointers.single().id)
+    }
+
+    @Test
     fun `pinch rejects spans that fall outside the screen`() {
         val injector = RecordingInjector()
-        val client = ShizukuTouchClient(injector, screenWidth = { 1000 })
+        val client = ShizukuTouchClient(injector, screenWidth = { 1000 }, screenHeight = { 2000 })
 
         // 半径 50：左边触点到 -10、右边触点到 1030，都要拒绝。
         assertFalse(client.pinch(40, 500, 100, 100, 16L))
         assertFalse(client.pinch(980, 500, 100, 100, 16L))
+        // 中心在屏幕外也要拒绝。
+        assertFalse(client.pinch(500, -10, 100, 100, 16L))
+        assertFalse(client.pinch(500, 2100, 100, 100, 16L))
         assertTrue(injector.frames.isEmpty())
 
         assertTrue(client.pinch(500, 500, 100, 100, 16L))

@@ -10,6 +10,9 @@ data class ClickAction(
 
 interface AutomationController {
     fun execute(action: AutomationAction)
+
+    /** 服务销毁时释放控制器占用的线程等资源。 */
+    fun close() = Unit
 }
 
 object NoOpAutomationController : AutomationController {
