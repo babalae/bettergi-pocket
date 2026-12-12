@@ -181,9 +181,9 @@ class TriggerForegroundService : Service() {
             delegate = when (touchMode) {
                 // 只有 Shizuku 模式才需要注入客户端，无障碍模式不用再建一份。
                 TouchMode.Shizuku -> ShizukuTouchClient(
-                screenWidth = { resources.displayMetrics.widthPixels },
-                screenHeight = { resources.displayMetrics.heightPixels },
-            )
+                    screenWidth = { resources.displayMetrics.widthPixels },
+                    screenHeight = { resources.displayMetrics.heightPixels },
+                )
                 TouchMode.Accessibility -> AccessibilityTouchClient
             },
         )

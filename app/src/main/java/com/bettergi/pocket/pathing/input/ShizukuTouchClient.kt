@@ -225,11 +225,11 @@ class ShizukuTouchClient(
 
     private fun hold(key: String, x: Int, y: Int): Boolean {
         if (x < 0 || y < 0) return false
-        // 上一次抬手失败时本地表和系统可能已经不一致，先整体清一遍再重新按。
-        if (releaseFailed) flushUnreliable()
         val fx = x.toFloat()
         val fy = y.toFloat()
         return synchronized(lock) {
+            // 上一次抬手失败时本地表和系统可能已经不一致，先整体清一遍再重新按。
+            if (releaseFailed) flushUnreliable()
             val existing = fingers[key]
             if (existing != null) {
                 // 摇杆换方向时只是移动同一个触点，不是重新按下；重复同一落点不重复注入。
@@ -281,7 +281,7 @@ class ShizukuTouchClient(
         }
     }
 
-    /** 抬手结果不可信时，先尽力清空一次系统侧触点，再把本地表复位。 */
+    /** 抬手结果不可信时，先尽力清空一次系统侧触点，再把本地表复位。调用方必须已持有 [lock]。 */
     private fun flushUnreliable() {
         val hadFingers = fingers.isNotEmpty()
         releaseFailed = false
