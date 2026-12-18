@@ -50,6 +50,48 @@ class BigMapTeyvat256Layer private constructor(baseMap: SceneBaseMap, assets: Ma
         }
     }
 
+    /**
+     * 根据上一次匹配到的 256 级别视野矩形做自适应局部扩展搜索，失败时退回全图搜索。
+     * 来源：BGI `BigMapTeyvat256Layer.GetBigMapRect(Mat, Rect)`。
+     */
+    fun getBigMapRect(greyBigMapMat: Mat, prevRect: Rect): Rect {
+        val rows = splitBlocks.size
+        if ((prevRect.width <= 0 && prevRect.height <= 0) || rows == 0) {
+            return getBigMapRect(greyBigMapMat)
+        }
+        val cols = splitBlocks[0].size
+        val range = KeyPointFeatureBlockHelper.getCellRange(mapSize256, rows, cols, prevRect)
+        val expand = 1
+        val rowStart = range[0] - expand
+        val rowEnd = range[1] + expand
+        val colStart = range[2] - expand
+        val colEnd = range[3] + expand
+
+        val resized = resize(greyBigMapMat, 1.0 / 4)
+        try {
+            val merged = KeyPointFeatureBlockHelper.mergeFeaturesInRange(
+                splitBlocks,
+                trainKeyPoints,
+                trainDescriptors,
+                rowStart,
+                rowEnd,
+                colStart,
+                colEnd,
+            )
+            val res = merged.use {
+                if (it.isEmpty) Rect(0, 0, 0, 0)
+                else siftMatcher.knnMatchRect(it.keyPoints, it.descriptor, resized)
+            }
+            return if (res.width <= 0 || res.height <= 0) {
+                siftMatcher.knnMatchRect(trainKeyPoints, trainDescriptors.floatMat(), resized)
+            } else {
+                res
+            }
+        } finally {
+            if (resized !== greyBigMapMat) resized.release()
+        }
+    }
+
     /** 无先验中心时的位置识别（BGI `TeyvatMap.GetBigMapPosition(Mat)`）。 */
     fun getBigMapPosition(greyBigMapMat: Mat): Point2f {
         val resized = resize(greyBigMapMat, 1.0 / 4)
