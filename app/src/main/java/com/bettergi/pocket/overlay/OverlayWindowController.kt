@@ -17,6 +17,7 @@ import android.util.Log
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
@@ -53,6 +54,7 @@ import com.bettergi.pocket.genshin.GenshinLaunchResult
 import com.bettergi.pocket.genshin.GenshinLauncher
 import com.bettergi.pocket.input.AccessibilityServiceHealth
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.mapmask.MultiTapDetector
 import com.bettergi.pocket.settings.TriggerSettings
 import com.bettergi.pocket.settings.TriggerSettingsRepository
 import java.text.SimpleDateFormat
@@ -130,6 +132,8 @@ class OverlayWindowController(
     var onPathingOpen: (() -> Unit)? = null
     var onPathingStop: (() -> Unit)? = null
     var onMapMaskPickerOpen: (() -> Unit)? = null
+    var onMapMaskDebugLogToggle: (() -> Boolean)? = null
+    private val debugTapDetector = MultiTapDetector()
     private var rowMapMask: View? = null
     private var switchMapMask: SwitchCompat? = null
     private var miniMapMaskChip: TextView? = null
@@ -245,8 +249,11 @@ class OverlayWindowController(
             if (Build.VERSION.SDK_INT >= 30) setFitInsetsTypes(0)
             if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
-        setupDragAndClick(bubbleView!!, lp) { setExpanded(true) }
-        setupDrag(root.findViewById(R.id.overlay_header), lp, snapOnRelease = false)
+        setupDragAndClick(bubbleView!!, lp) {
+            recordDebugTap()
+            setExpanded(true)
+        }
+        setupDrag(root.findViewById(R.id.overlay_header), lp, snapOnRelease = false) { recordDebugTap() }
         root.findViewById<View>(R.id.overlay_collapse).setOnClickListener { setExpanded(false) }
         root.setOnTouchListener { _, event -> if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) { collapseOnOutsideTouch(); true } else false }
         logToggleButton?.setOnClickListener { setLogWindowVisible(!logWindowVisible) }
@@ -295,10 +302,6 @@ class OverlayWindowController(
                     updatingUi = false
                 } else {
                     settingsRepository.setMapMaskEnabled(checked)
-                    if (checked && !logWindowVisible) {
-                        logExpanded = true
-                        setLogWindowVisible(true)
-                    }
                 }
             }
         }
@@ -461,6 +464,7 @@ class OverlayWindowController(
         expanded = false
         pendingCollapseOnOutside = false
         talkingUntilMs = 0L
+        debugTapDetector.reset()
         hideLogWindow()
         val view = rootView ?: return
         settingsRepository.removeListener(settingsListener)
@@ -1076,20 +1080,31 @@ class OverlayWindowController(
         prefs.edit().putInt(KEY_LOG_X, lp.x).putInt(KEY_LOG_Y, lp.y).apply()
     }
 
+    private fun recordDebugTap() {
+        if (!debugTapDetector.onTap(SystemClock.elapsedRealtime())) return
+        val enabled = onMapMaskDebugLogToggle?.invoke() ?: return
+        if (enabled) {
+            expandStatusBar()
+        }
+    }
+
     private fun setupDrag(
         dragHandle: View,
         lp: WindowManager.LayoutParams,
         snapOnRelease: Boolean,
+        onClick: (() -> Unit)? = null,
     ) {
         var startX = 0
         var startY = 0
         var touchX = 0f
         var touchY = 0f
+        var moved = false
 
-        dragHandle.setOnTouchListener { _, event ->
+        dragHandle.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
+                    moved = false
                     startX = lp.x
                     startY = lp.y
                     touchX = event.rawX
@@ -1097,15 +1112,36 @@ class OverlayWindowController(
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    lp.x = startX + (event.rawX - touchX).toInt()
-                    lp.y = startY + (event.rawY - touchY).toInt()
-                    clampToScreen(lp)
+                    val dx = (event.rawX - touchX).toInt()
+                    val dy = (event.rawY - touchY).toInt()
+                    if (!moved && (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop)) {
+                        moved = true
+                    }
+                    if (moved) {
+                        lp.x = startX + dx
+                        lp.y = startY + dy
+                        clampToScreen(lp)
+                    }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    persistPosition(lp)
-                    if (snapOnRelease && !expanded) {
-                        snapToEdge(lp, animate = true)
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        v.performClick()
+                        onClick?.invoke()
+                    } else {
+                        persistPosition(lp)
+                        if (snapOnRelease && !expanded) {
+                            snapToEdge(lp, animate = true)
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (moved) {
+                        persistPosition(lp)
+                        if (snapOnRelease && !expanded) {
+                            snapToEdge(lp, animate = true)
+                        }
                     }
                     true
                 }

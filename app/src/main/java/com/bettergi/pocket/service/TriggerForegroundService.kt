@@ -190,12 +190,19 @@ class TriggerForegroundService : Service() {
         }
         overlayController.onPathingOpen = { pathingWindow.show() }
         overlayController.onPathingStop = { pathingController.stop() }
-        val maskLogger = MapMaskLogger(applicationContext) { message -> overlayController.log(message) }
+        val maskLogger = MapMaskLogger(applicationContext, overlayLog = { message -> overlayController.log(message) })
         mapMaskLogger = maskLogger
-        maskLogger.info(
-            "初始化完成 phoneHud=${phoneHud != null} assets=${MapManager.assets != null} logs=${maskLogger.logFilePaths().joinToString()}",
-            showInOverlay = true,
-        )
+        overlayController.onMapMaskDebugLogToggle = {
+            val enabled = maskLogger.toggle()
+            if (enabled) {
+                val settings = settingsRepository.get()
+                maskLogger.info(
+                    "当前状态 phoneHud=${phoneHud != null} assets=${MapManager.assets != null} share=${settings.screenShareEnabled} mapMask=${settings.mapMaskEnabled} miniMap=${settings.miniMapMaskEnabled}",
+                    showInOverlay = true,
+                )
+            }
+            enabled
+        }
         val maskState = MapMaskState()
         mapMaskState = maskState
         mapMaskFeature = MapMaskFeature(
