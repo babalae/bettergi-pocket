@@ -29,10 +29,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * 地图遮罩触发器：驱动大地图与小地图的异步定位并更新 [MapMaskState]。
+ * 大地图采用「帧间相对位移快速预测（~30-40 FPS）+ 异步 SIFT 锚定前向纠偏」双通路，
+ * 拖动地图时零等待跟随，SIFT 完成后自动按期间累计位移前向投影消除回弹。
  * 来源：BGI `GameTask/MapMask/MapMaskTrigger.cs`。
  */
 class MapMaskFeature(
@@ -50,6 +54,9 @@ class MapMaskFeature(
         val matchMethod: String,
         val screenWidth: Int,
         val screenHeight: Int,
+        val generation: Long,
+        val baseCumFracDx: Double,
+        val baseCumFracDy: Double,
     ) {
         fun release() {
             greyMat.release()
@@ -68,12 +75,23 @@ class MapMaskFeature(
         }
     }
 
-    private val stabilityDetector = TemplateMatchStabilityDetector()
+    private val motionTracker = BigMapMotionTracker()
     private val navigationInstance = NavigationInstance()
-    private val prevRectLock = Any()
+
+    private val viewportLock = Any()
     private var prevRect: Rect = Rect(0, 0, 0, 0)
-    private var stableCount = 0
+    private var trackedViewport: MapViewport = MapViewport.EMPTY
+    private var trackingGeneration: Long = 0L
+    private var cumFracDx: Double = 0.0
+    private var cumFracDy: Double = 0.0
+    private var lastSiftEnqueueMs: Long = 0L
+    private var lastBigMapApplyMs: Long = 0L
+    private var lastSiftCumDx: Double = 0.0
+    private var lastSiftCumDy: Double = 0.0
+    private var needsStationaryRefine: Boolean = false
+
     private var prevExecuteMs = 0L
+    private var lastFrameSequence = -1L
     private var cachedLocator: MiniMapLocator? = null
 
     private var lastHeartbeatMs = 0L
@@ -90,6 +108,9 @@ class MapMaskFeature(
     @Volatile
     private var active = false
 
+    @Volatile
+    private var inBigMapNow = false
+
     override fun isEnabled(settings: TriggerSettings): Boolean {
         val enabled = BuildConfig.PATHING_ENABLED && settings.screenShareEnabled && settings.mapMaskEnabled
         if (!enabled && active) {
@@ -98,17 +119,19 @@ class MapMaskFeature(
         return enabled
     }
 
+    override fun preferredTickIntervalMs(settings: TriggerSettings): Long? {
+        return if (active && inBigMapNow) BIG_MAP_TICK_INTERVAL_MS else null
+    }
+
     fun onDisabled() {
         val wasActive = active
         active = false
+        inBigMapNow = false
         pendingBigMap.getAndSet(null)?.release()
         pendingMiniMap.getAndSet(null)?.release()
-        synchronized(prevRectLock) {
-            prevRect = Rect(0, 0, 0, 0)
-        }
-        stableCount = 0
+        resetBigMapTracking()
+        lastFrameSequence = -1L
         lastStateTag = ""
-        stabilityDetector.reset()
         navigationInstance.reset()
         mapState.reset()
         if (wasActive) {
@@ -119,7 +142,23 @@ class MapMaskFeature(
     fun release() {
         onDisabled()
         workerPool.shutdownNow()
-        stabilityDetector.close()
+        motionTracker.close()
+    }
+
+    private fun resetBigMapTracking() {
+        synchronized(viewportLock) {
+            prevRect = Rect(0, 0, 0, 0)
+            trackedViewport = MapViewport.EMPTY
+            trackingGeneration++
+            cumFracDx = 0.0
+            cumFracDy = 0.0
+            lastSiftEnqueueMs = 0L
+            lastBigMapApplyMs = 0L
+            lastSiftCumDx = 0.0
+            lastSiftCumDy = 0.0
+            needsStationaryRefine = false
+        }
+        motionTracker.reset()
     }
 
     override fun onTick(tick: FeatureTick, settings: TriggerSettings, actions: ActionEmitter) {
@@ -136,11 +175,14 @@ class MapMaskFeature(
         }
 
         val now = SystemClock.elapsedRealtime()
-        if (now - prevExecuteMs < MIN_INTERVAL_MS) return
+        val minInterval = if (inBigMapNow) BIG_MAP_MIN_INTERVAL_MS else IDLE_MIN_INTERVAL_MS
+        if (now - prevExecuteMs < minInterval) return
         prevExecuteMs = now
 
         val fg = genshinInForeground()
         if (fg == false) {
+            inBigMapNow = false
+            resetBigMapTracking()
             logTickState(now, "fg=false", "原神不在前台(fg=false)，跳过识别")
             mapState.reset()
             return
@@ -151,50 +193,113 @@ class MapMaskFeature(
             logTickState(now, "content=null", "本拍未获取到画面(content=null)")
             return
         }
+
         // 宽 > 1920 时 CaptureContent.fromBgr 会通过 deriveTo1080P() 释放 nativeRegion.srcMat，
-        // 有效图像位于 captureRectArea.srcMat；小地图浮窗屏幕坐标则按原生屏宽/高换算。
-        val frameBgr = content.captureRectArea.srcMat.takeUnless { it.empty() }
-            ?: content.nativeRegion.srcMat
+        // 有效图像位于 captureRectArea；复用其 cacheGreyMatSafe 避免每帧重复 BGR->Gray 转换。
+        val activeRegion = if (!content.captureRectArea.srcMat.empty()) content.captureRectArea else content.nativeRegion
+        val frameBgr = activeRegion.srcMat
         if (frameBgr.empty()) {
             logTickState(now, "emptyMat", "画面 Mat 为空 (screen=${tick.screenWidth}x${tick.screenHeight})")
             return
         }
 
+        // 静止复用缓存帧时（相同 sequence）且已锁定大地图，跳过重复检测与追踪
+        if (tick.frameSequence > 0L && tick.frameSequence == lastFrameSequence && inBigMapNow) {
+            val hasLock = synchronized(viewportLock) { !trackedViewport.isEmpty && !needsStationaryRefine }
+            if (hasLock) return
+        }
+        lastFrameSequence = tick.frameSequence
+
         try {
-            val inBigMap = vision.isInBigMap(frameBgr)
+            val frameGray = activeRegion.cacheGreyMatSafe
+            val inBigMap = vision.isInBigMap(frameGray)
+            inBigMapNow = inBigMap
             val matchMethod = pathingSettings.get().mapMatchingMethod.value
             var clearMiniMapViewport: MapViewport? = null
+            var predictedBigMapViewport: MapViewport? = null
 
             if (inBigMap) {
-                val grey1080 = to1080pGray(frameBgr)
+                val grey1080 = to1080pGray(frameGray)
                 try {
-                    val isStable = stabilityDetector.isStable(grey1080)
-                    if (isStable) {
-                        stableCount++
-                        if (stableCount >= 20) stableCount = 0
-                    } else {
-                        stableCount = 0
+                    val track = motionTracker.track(grey1080)
+                    var shouldEnqueueSift = false
+                    var gen = 0L
+                    var baseDx = 0.0
+                    var baseDy = 0.0
+
+                    synchronized(viewportLock) {
+                        if (track.tracked) {
+                            if (track.moved) {
+                                needsStationaryRefine = true
+                                if (!trackedViewport.isEmpty) {
+                                    cumFracDx += track.fracDx
+                                    cumFracDy += track.fracDy
+                                    trackedViewport = trackedViewport.shiftByScreenFraction(track.fracDx, track.fracDy)
+                                    prevRect = viewport2048ToRect256(trackedViewport)
+                                    predictedBigMapViewport = trackedViewport
+                                }
+                                val driftSinceSift = hypot(cumFracDx - lastSiftCumDx, cumFracDy - lastSiftCumDy)
+                                if (trackedViewport.isEmpty ||
+                                    now - lastSiftEnqueueMs >= SIFT_MOVING_REFRESH_MS ||
+                                    driftSinceSift >= SIFT_DRIFT_REFRESH_FRAC
+                                ) {
+                                    shouldEnqueueSift = true
+                                }
+                            } else {
+                                // 拖动刚停稳时做一次 SIFT 精校准；未锁定时立即定位
+                                if (trackedViewport.isEmpty || needsStationaryRefine) {
+                                    needsStationaryRefine = false
+                                    shouldEnqueueSift = true
+                                }
+                            }
+                        } else {
+                            // 首帧、缩放或快速跳转：重置连续位移代际并立即 SIFT 定位
+                            trackingGeneration++
+                            cumFracDx = 0.0
+                            cumFracDy = 0.0
+                            lastSiftCumDx = 0.0
+                            lastSiftCumDy = 0.0
+                            needsStationaryRefine = false
+                            shouldEnqueueSift = true
+                        }
+
+                        if (shouldEnqueueSift) {
+                            gen = trackingGeneration
+                            baseDx = cumFracDx
+                            baseDy = cumFracDy
+                            lastSiftEnqueueMs = now
+                            lastSiftCumDx = cumFracDx
+                            lastSiftCumDy = cumFracDy
+                        }
                     }
+
                     logTickState(
                         now,
                         "bigMap",
-                        "识别到大地图 ${frameBgr.cols()}x${frameBgr.rows()}(screen=${tick.screenWidth}x${tick.screenHeight}) fg=$fg stable=$isStable($stableCount) sim=${"%.3f".format(stabilityDetector.lastSimilarity)}",
+                        "识别到大地图 ${frameBgr.cols()}x${frameBgr.rows()}(screen=${tick.screenWidth}x${tick.screenHeight}) fg=$fg tracked=${track.tracked} moved=${track.moved} conf=${"%.3f".format(track.confidence)}",
                     )
 
-                    if (stableCount == 0) {
-                        enqueueBigMap(BigMapWorkItem(grey1080.clone(), matchMethod, tick.screenWidth, tick.screenHeight))
+                    if (shouldEnqueueSift) {
+                        enqueueBigMap(
+                            BigMapWorkItem(
+                                greyMat = grey1080.clone(),
+                                matchMethod = matchMethod,
+                                screenWidth = tick.screenWidth,
+                                screenHeight = tick.screenHeight,
+                                generation = gen,
+                                baseCumFracDx = baseDx,
+                                baseCumFracDy = baseDy,
+                            ),
+                        )
                     }
                 } finally {
-                    grey1080.release()
+                    if (grey1080 !== frameGray) grey1080.release()
                 }
                 clearMiniMapViewport = MapViewport.EMPTY
             } else {
-                synchronized(prevRectLock) {
-                    prevRect = Rect(0, 0, 0, 0)
-                }
-                stableCount = 0
+                resetBigMapTracking()
                 if (settings.miniMapMaskEnabled) {
-                    val inMainUi = vision.isInMainUi(frameBgr)
+                    val inMainUi = vision.isInMainUi(frameGray)
                     if (inMainUi) {
                         val locator = getMiniMapLocator()
                         val screenRect = locator?.nativeRect(tick.screenWidth, tick.screenHeight)
@@ -230,7 +335,7 @@ class MapMaskFeature(
 
             mapState.update(
                 isInBigMap = inBigMap,
-                bigMapViewport = if (inBigMap) null else MapViewport.EMPTY,
+                bigMapViewport = if (inBigMap) predictedBigMapViewport else MapViewport.EMPTY,
                 miniMapViewport = clearMiniMapViewport,
                 screenWidth = tick.screenWidth,
                 screenHeight = tick.screenHeight,
@@ -318,7 +423,7 @@ class MapMaskFeature(
     }
 
     private fun processBigMap(item: BigMapWorkItem) {
-        if (!active) return
+        if (!active || !inBigMapNow) return
         val assets = MapManager.assets
         if (assets == null) {
             logger?.warn("大地图定位跳过: MapManager.assets 为空")
@@ -330,7 +435,7 @@ class MapMaskFeature(
             logger?.warn("大地图定位跳过: sceneMap 类型不匹配")
             return
         }
-        val prev = synchronized(prevRectLock) { prevRect }
+        val prev = synchronized(viewportLock) { prevRect }
         val rect256 = BigMapTeyvat256Layer.getInstance(sceneMap, assets).getBigMapRect(item.greyMat, prev)
         val cost = SystemClock.elapsedRealtime() - started
         if (rect256.width <= 0 || rect256.height <= 0) {
@@ -341,25 +446,49 @@ class MapMaskFeature(
             return
         }
         if (rect256.width < 50 || rect256.height < 40 || rect256.width > 3000 || rect256.height > 1800) {
-            synchronized(prevRectLock) { prevRect = Rect(0, 0, 0, 0) }
+            synchronized(viewportLock) { prevRect = Rect(0, 0, 0, 0) }
             logger?.warn("大地图视口异常被过滤: rect256=$rect256 (${cost}ms)")
             return
         }
-        synchronized(prevRectLock) { prevRect = rect256 }
-        if (!active) return
+        if (!active || !inBigMapNow) return
+
         val s = TeyvatMap.BIG_MAP_256_SCALE_TO_2048.toDouble()
-        val rect2048 = MapViewport(
+        val rawViewport2048 = MapViewport(
             x = rect256.x * s,
             y = rect256.y * s,
             width = rect256.width * s,
             height = rect256.height * s,
         )
+
+        val now = SystemClock.elapsedRealtime()
+        val finalViewport: MapViewport? = synchronized(viewportLock) {
+            if (item.generation == trackingGeneration) {
+                // 把 SIFT 异步计算期间发生的连续拖动位移前向投影到当前帧，消除回弹
+                val deltaDx = cumFracDx - item.baseCumFracDx
+                val deltaDy = cumFracDy - item.baseCumFracDy
+                val projected = rawViewport2048.shiftByScreenFraction(deltaDx, deltaDy)
+                trackedViewport = projected
+                prevRect = viewport2048ToRect256(projected)
+                lastBigMapApplyMs = now
+                projected
+            } else if (trackedViewport.isEmpty || pendingBigMap.get() == null || now - lastBigMapApplyMs >= STALE_FORCE_APPLY_MS) {
+                // 连续缩放/跳转时队列可能持续非空，定期强制落地最新完成的锚点避免视口饥饿冻结
+                trackedViewport = rawViewport2048
+                prevRect = rect256
+                lastBigMapApplyMs = now
+                rawViewport2048
+            } else {
+                null
+            }
+        }
+        if (finalViewport == null) return
+
         if (started - lastBigMapLogMs >= WORKER_LOG_MS) {
             lastBigMapLogMs = started
             logger?.info("大地图定位成功 rect256=${rect256.x},${rect256.y},${rect256.width}x${rect256.height} (${cost}ms)")
         }
         mapState.update(
-            bigMapViewport = rect2048,
+            bigMapViewport = finalViewport,
             screenWidth = item.screenWidth,
             screenHeight = item.screenHeight,
         )
@@ -399,26 +528,45 @@ class MapMaskFeature(
 
     companion object {
         private const val TAG = "BetterGI.MapMask"
-        private const val MIN_INTERVAL_MS = 50L
+        private const val BIG_MAP_TICK_INTERVAL_MS = 25L
+        private const val BIG_MAP_MIN_INTERVAL_MS = 16L
+        private const val IDLE_MIN_INTERVAL_MS = 50L
+        private const val SIFT_MOVING_REFRESH_MS = 350L
+        private const val SIFT_DRIFT_REFRESH_FRAC = 0.25
+        private const val STALE_FORCE_APPLY_MS = 120L
         private const val HEARTBEAT_LOG_MS = 3000L
         private const val WORKER_LOG_MS = 2000L
 
+        internal fun viewport2048ToRect256(viewport: MapViewport): Rect {
+            if (viewport.isEmpty) return Rect(0, 0, 0, 0)
+            val s = TeyvatMap.BIG_MAP_256_SCALE_TO_2048.toDouble()
+            return Rect(
+                (viewport.x / s).roundToInt(),
+                (viewport.y / s).roundToInt(),
+                (viewport.width / s).roundToInt().coerceAtLeast(1),
+                (viewport.height / s).roundToInt().coerceAtLeast(1),
+            )
+        }
+
         /** 缩放到不超过 1080p 内容尺度并转灰度，匹配 `BigMapTeyvat256Layer` 输入口径。 */
-        internal fun to1080pGray(bgr: Mat): Mat {
-            val k = min(bgr.cols() / 1920.0, bgr.rows() / 1080.0)
-            val source = if (k > 1.0) {
+        internal fun to1080pGray(src: Mat): Mat {
+            val k = min(src.cols() / 1920.0, src.rows() / 1080.0)
+            val resized = if (k > 1.0) {
                 val dst = Mat()
-                Imgproc.resize(bgr, dst, Size(bgr.cols() / k, bgr.rows() / k), 0.0, 0.0, Imgproc.INTER_AREA)
+                Imgproc.resize(src, dst, Size(src.cols() / k, src.rows() / k), 0.0, 0.0, Imgproc.INTER_AREA)
                 dst
             } else {
-                bgr
+                src
+            }
+            if (resized.channels() == 1) {
+                return resized
             }
             val gray = Mat()
             try {
-                Imgproc.cvtColor(source, gray, Imgproc.COLOR_BGR2GRAY)
+                Imgproc.cvtColor(resized, gray, Imgproc.COLOR_BGR2GRAY)
                 return gray
             } finally {
-                if (source !== bgr) source.release()
+                if (resized !== src) resized.release()
             }
         }
 

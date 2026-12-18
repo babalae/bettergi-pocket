@@ -139,6 +139,21 @@ data class MapViewport(
             py >= y - inflateY && py <= y + height + inflateY
     }
 
+    /**
+     * 按屏幕内容归一化位移预测新视口：地图画面向右/下移动 (fracDx, fracDy) 时，
+     * 视口左上角在底图坐标系中向左/上移动对应比例。
+     */
+    fun shiftByScreenFraction(fracDx: Double, fracDy: Double): MapViewport {
+        if (isEmpty) return this
+        if (fracDx == 0.0 && fracDy == 0.0) return this
+        return MapViewport(
+            x = x - fracDx * width,
+            y = y - fracDy * height,
+            width = width,
+            height = height,
+        )
+    }
+
     companion object {
         val EMPTY = MapViewport(0.0, 0.0, 0.0, 0.0)
     }

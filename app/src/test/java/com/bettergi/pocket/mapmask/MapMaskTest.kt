@@ -228,4 +228,56 @@ class MapMaskTest {
         assertEquals(32768.0 - expectedSize / 2.0, viewport.x, 1e-6)
         assertEquals(24576.0 - expectedSize / 2.0, viewport.y, 1e-6)
     }
+
+    @Test
+    fun `big map motion tracker measures pan displacement and viewport forward projection`() {
+        PathingTestData.ensureOpenCv()
+        // Construct a textured synthetic map image (640x360) with unique non-repeating patterns
+        val full = Mat(500, 800, CvType.CV_8UC1, Scalar(40.0))
+        for (i in 0 until 60) {
+            val x = (i * 73) % 720 + 20
+            val y = (i * 47) % 420 + 20
+            val w = 18 + (i % 5) * 7
+            val h = 14 + (i % 4) * 6
+            val v = 90.0 + (i * 29) % 150
+            full.submat(y, (y + h).coerceAtMost(500), x, (x + w).coerceAtMost(800)).setTo(Scalar(v))
+        }
+        // Frame 1: crop at (100, 80) size 640x360
+        val f1 = full.submat(80, 440, 100, 740).clone()
+        // Simulate dragging map RIGHT by 24px and DOWN by 16px on screen:
+        // camera viewport shifts LEFT by 24px and UP by 16px in full image -> crop at (76, 64)
+        val f2 = full.submat(64, 424, 76, 716).clone()
+        val tracker = BigMapMotionTracker(trackWidth = 320)
+        try {
+            val r0 = tracker.track(f1)
+            assertFalse(r0.tracked)
+
+            // Identical frame -> stationary
+            val rStill = tracker.track(f1)
+            assertTrue(rStill.tracked)
+            assertFalse(rStill.moved)
+            assertEquals(0.0, rStill.fracDx, 1e-6)
+            assertEquals(0.0, rStill.fracDy, 1e-6)
+
+            // Panned frame -> expects fracDx = +24/640 = +0.0375, fracDy = +16/360 = +0.04444...
+            val rPan = tracker.track(f2)
+            assertTrue(rPan.tracked)
+            assertTrue(rPan.moved)
+            assertEquals(24.0 / 640.0, rPan.fracDx, 0.005)
+            assertEquals(16.0 / 360.0, rPan.fracDy, 0.005)
+
+            // Viewport forward projection
+            val vp0 = MapViewport(1000.0, 2000.0, 4000.0, 2250.0)
+            val vp1 = vp0.shiftByScreenFraction(rPan.fracDx, rPan.fracDy)
+            assertEquals(1000.0 - (24.0 / 640.0) * 4000.0, vp1.x, 20.0)
+            assertEquals(2000.0 - (16.0 / 360.0) * 2250.0, vp1.y, 12.0)
+            assertEquals(4000.0, vp1.width, 1e-6)
+            assertEquals(2250.0, vp1.height, 1e-6)
+        } finally {
+            f1.release()
+            f2.release()
+            full.release()
+            tracker.close()
+        }
+    }
 }
