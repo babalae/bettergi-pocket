@@ -21,6 +21,10 @@ import com.bettergi.pocket.feature.autoskip.AutoSkipFeature
 import com.bettergi.pocket.genshin.GenshinLaunchMonitor
 import com.bettergi.pocket.genshin.GenshinLauncher
 import com.bettergi.pocket.input.AccessibilityAutomationController
+import com.bettergi.pocket.mapmask.MapMaskFeature
+import com.bettergi.pocket.mapmask.MapMaskLogger
+import com.bettergi.pocket.mapmask.MapMaskOverlayController
+import com.bettergi.pocket.mapmask.MapMaskState
 import com.bettergi.pocket.input.InputAccessibilityService
 import com.bettergi.pocket.overlay.OverlayWindowController
 import com.bettergi.pocket.pathing.PathingController
@@ -54,6 +58,10 @@ class TriggerForegroundService : Service() {
     private lateinit var pathingSettingsRepository: PathingSettingsRepository
     private lateinit var pathingRouteStore: PathingRouteStore
     private lateinit var pathingWindow: PathingWindow
+    private var mapMaskLogger: MapMaskLogger? = null
+    private var mapMaskState: MapMaskState? = null
+    private var mapMaskFeature: MapMaskFeature? = null
+    private var mapMaskOverlayController: MapMaskOverlayController? = null
     private val debugRecoveryRequested = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile
@@ -63,6 +71,10 @@ class TriggerForegroundService : Service() {
     private var shutDown = false
 
     private val settingsListener: (TriggerSettings) -> Unit = { settings ->
+        mapMaskLogger?.info(
+            "设置变化 share=${settings.screenShareEnabled} mapMask=${settings.mapMaskEnabled} miniMap=${settings.miniMapMaskEnabled} capturing=${captureController.isRunning()}",
+            showInOverlay = settings.mapMaskEnabled,
+        )
         if (settings.screenShareEnabled) {
             if (!captureController.isRunning()) {
                 requestCapturePermission()
@@ -106,16 +118,18 @@ class TriggerForegroundService : Service() {
             canAutoLaunch = { !requestingCapturePermission && !shutDown },
         )
         recognitionAssets = RecognitionAssets(applicationContext.assets)
+        if (BuildConfig.PATHING_ENABLED) initializePathing()
+        val features = buildList {
+            add(AutoPickFeature())
+            add(AutoSkipFeature(recognitionAssets, overlayController))
+            mapMaskFeature?.let { add(it) }
+        }
         engine = TriggerEngine(
             settingsRepository = settingsRepository,
             captureController = captureController,
-            features = listOf(
-                AutoPickFeature(),
-                AutoSkipFeature(recognitionAssets, overlayController),
-            ),
+            features = features,
             actionController = AccessibilityAutomationController(overlayController),
         )
-        if (BuildConfig.PATHING_ENABLED) initializePathing()
         settingsRepository.addListener(settingsListener)
         genshinLaunchMonitor.start()
     }
@@ -137,6 +151,7 @@ class TriggerForegroundService : Service() {
             onStatus = { text -> overlayController.setPathingStatus(text) },
             onRouteChanged = { running ->
                 overlayController.setRouteRunning(running)
+                if (running) mapMaskFeature?.onDisabled()
                 if (!running) debugRecoveryRequested.set(false)
             },
             captureSize = { captureController.capturedSize() },
@@ -175,6 +190,37 @@ class TriggerForegroundService : Service() {
         }
         overlayController.onPathingOpen = { pathingWindow.show() }
         overlayController.onPathingStop = { pathingController.stop() }
+        val maskLogger = MapMaskLogger(applicationContext, overlayLog = { message -> overlayController.log(message) })
+        mapMaskLogger = maskLogger
+        overlayController.onMapMaskDebugLogToggle = {
+            val enabled = maskLogger.toggle()
+            if (enabled) {
+                val settings = settingsRepository.get()
+                maskLogger.info(
+                    "当前状态 phoneHud=${phoneHud != null} assets=${MapManager.assets != null} share=${settings.screenShareEnabled} mapMask=${settings.mapMaskEnabled} miniMap=${settings.miniMapMaskEnabled}",
+                    showInOverlay = true,
+                )
+            }
+            enabled
+        }
+        val maskState = MapMaskState()
+        mapMaskState = maskState
+        mapMaskFeature = MapMaskFeature(
+            mapState = maskState,
+            vision = phoneHud ?: UnavailablePathingVision,
+            loadLayout = { MapManager.assets?.let { PathingLayout.load(it) } },
+            pathingSettings = pathingSettingsRepository,
+            genshinInForeground = { InputAccessibilityService.isGenshinInForeground() },
+            logger = maskLogger,
+        )
+        val maskOverlay = MapMaskOverlayController(
+            baseContext = applicationContext,
+            triggerSettings = settingsRepository,
+            mapState = maskState,
+            logger = maskLogger,
+        )
+        mapMaskOverlayController = maskOverlay
+        overlayController.onMapMaskPickerOpen = { maskOverlay.openPicker() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -285,6 +331,8 @@ class TriggerForegroundService : Service() {
             pathingController.stop()
         }
         if (::pathingWindow.isInitialized) pathingWindow.release()
+        mapMaskFeature?.release()
+        mapMaskOverlayController?.release()
         engine.release()
         captureController.stop()
         overlayController.hide()
@@ -296,6 +344,7 @@ class TriggerForegroundService : Service() {
         if (::pathingController.isInitialized) {
             pathingController.stop()
         }
+        mapMaskFeature?.onDisabled()
         engine.stop()
         captureController.stop()
         if (!shutDown) {

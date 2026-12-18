@@ -124,4 +124,37 @@ class NavigationInstance {
         }
         return p
     }
+
+    /**
+     * 稳定定位并返回 (图像坐标, 命中图层 scale)，失败返回 null。
+     * 供地图遮罩计算小地图视口范围。
+     */
+    @Synchronized
+    fun getPositionStableWithResult(miniMap: Mat, mapName: String, mapMatchMethod: String?): Pair<Point2f, Float?>? {
+        val now = System.nanoTime()
+        val sceneMap = MapManager.getMap(mapName, mapMatchMethod)
+        var match: Pair<Point2f, Float?>? = if (sceneMap is SceneBaseMapByTemplateMatch) {
+            sceneMap.getMiniMapMatch(miniMap, prevX, prevY, 0)
+        } else {
+            val p = sceneMap.getMiniMapPosition(miniMap, prevX, prevY)
+            if (p.isDefault) null else p to null
+        }
+
+        if (match == null || (prevX > 0 && prevY > 0 && match.first.distanceTo(Point2f(prevX, prevY)) > 150)) {
+            prevX = -1f
+            prevY = -1f
+            match = if (sceneMap is SceneBaseMapByTemplateMatch) {
+                sceneMap.getMiniMapMatch(miniMap, -1f, -1f, 2)
+            } else {
+                val p = sceneMap.getMiniMapPosition(miniMap, -1f, -1f)
+                if (p.isDefault) null else p to null
+            }
+        }
+        if (match != null && !match.first.isDefault && now > captureTime) {
+            prevX = match.first.x
+            prevY = match.first.y
+            captureTime = now
+        }
+        return match?.takeIf { !it.first.isDefault }
+    }
 }

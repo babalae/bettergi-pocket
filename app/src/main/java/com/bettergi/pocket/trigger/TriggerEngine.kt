@@ -2,6 +2,7 @@ package com.bettergi.pocket.trigger
 
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import com.bettergi.pocket.capture.ScreenCaptureController
 import com.bettergi.pocket.input.ActionEmitter
@@ -69,13 +70,14 @@ class TriggerEngine(
                 return
             }
 
+            val tickStart = SystemClock.elapsedRealtime()
             try {
                 val emitter = BufferedActionEmitter()
                 if (needFrame) {
                     val captured = captureController.acquireLatestBgr()
                     if (captured != null) {
                         CaptureContent.fromBgr(captured.bgr, captured.width, captured.height).use { content ->
-                            val tick = FeatureTick(captured.width, captured.height, content)
+                            val tick = FeatureTick(captured.width, captured.height, content, captured.sequence)
                             enabled.forEach { it.onTick(tick, settings, emitter) }
                         }
                     } else {
@@ -99,7 +101,14 @@ class TriggerEngine(
                 Log.e(TAG, "recognize frame failed", e)
             }
 
-            handler.postDelayed(this, TICK_INTERVAL_MS)
+            val targetInterval = enabled
+                .mapNotNull { it.preferredTickIntervalMs(settings) }
+                .minOrNull()
+                ?.coerceIn(MIN_TICK_INTERVAL_MS, TICK_INTERVAL_MS)
+                ?: TICK_INTERVAL_MS
+            val elapsed = SystemClock.elapsedRealtime() - tickStart
+            val delay = (targetInterval - elapsed).coerceAtLeast(1L)
+            handler.postDelayed(this, delay)
         }
     }
 
@@ -118,6 +127,7 @@ class TriggerEngine(
 
     private companion object {
         const val TAG = "BetterGI.Engine"
+        const val MIN_TICK_INTERVAL_MS = 16L
         const val TICK_INTERVAL_MS = 100L
         const val WAIT_CAPTURE_MS = 300L
     }

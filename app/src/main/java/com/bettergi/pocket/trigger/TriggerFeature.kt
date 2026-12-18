@@ -11,6 +11,7 @@ class FeatureTick(
     val screenWidth: Int,
     val screenHeight: Int,
     val content: CaptureContent?,
+    val frameSequence: Long = 0L,
 )
 
 interface TriggerFeature {
@@ -23,6 +24,11 @@ interface TriggerFeature {
      * 不需要时引擎只丢弃积压帧，避免全屏 RGBA 拷贝和 Mat 转换。
      */
     fun needsFrame(settings: TriggerSettings): Boolean = isEnabled(settings)
+
+    /**
+     * 期望的下一拍周期（毫秒）；返回 null 表示使用引擎默认周期。
+     */
+    fun preferredTickIntervalMs(settings: TriggerSettings): Long? = null
 
     fun onTick(tick: FeatureTick, settings: TriggerSettings, actions: ActionEmitter)
 }

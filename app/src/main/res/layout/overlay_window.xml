@@ -52,6 +52,14 @@
                         </LinearLayout>
                         <ImageButton style="@style/Pocket.IconButton" android:id="@+id/overlay_pathing_start" android:src="@drawable/ic_ui_play_arrow" android:contentDescription="执行上次选择的路线" app:tint="@color/pocket_text_secondary"/>
                     </LinearLayout>
+                    <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginStart="44dp" android:background="@color/pocket_divider"/>
+                    <LinearLayout android:id="@+id/overlay_row_map_mask" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="44dp" android:orientation="horizontal" android:gravity="center_vertical" android:paddingHorizontal="12dp" android:paddingVertical="4dp">
+                        <ImageView android:layout_width="20dp" android:layout_height="20dp" android:layout_marginEnd="12dp" android:src="@drawable/ic_ui_my_location" app:tint="@color/pocket_text_secondary" android:importantForAccessibility="no"/>
+                        <TextView style="@style/Pocket.Text" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="地图遮罩"/>
+                        <TextView android:id="@+id/overlay_minimap_mask_chip" style="@style/Pocket.Text.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginEnd="4dp" android:minHeight="28dp" android:gravity="center" android:paddingHorizontal="6dp" android:text="小地图" android:background="@drawable/bg_pocket_chip" android:textColor="@color/pocket_primary"/>
+                        <TextView android:id="@+id/overlay_map_mask_picker_chip" style="@style/Pocket.Text.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginEnd="4dp" android:minHeight="28dp" android:gravity="center" android:paddingHorizontal="6dp" android:text="标点" android:background="@drawable/bg_pocket_chip" android:textColor="@color/pocket_primary"/>
+                        <androidx.appcompat.widget.SwitchCompat android:id="@+id/overlay_switch_map_mask" android:layout_width="wrap_content" android:layout_height="wrap_content" android:contentDescription="地图遮罩" app:thumbTint="@color/overlay_switch_thumb" app:trackTint="@color/overlay_switch_track"/>
+                    </LinearLayout>
                 </LinearLayout>
                 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:orientation="vertical" android:background="@drawable/bg_pocket_group">
                     <LinearLayout android:id="@+id/overlay_row_launch" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="44dp" android:orientation="horizontal" android:gravity="center_vertical" android:paddingHorizontal="12dp" android:paddingVertical="4dp">

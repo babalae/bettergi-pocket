@@ -86,15 +86,25 @@ abstract class SceneBaseMapByTemplateMatch(
     }
 
     fun getMiniMapPosition(miniMapMat: Mat, prevX: Float, prevY: Float, rank: Int): Point2f {
+        return getMiniMapMatch(miniMapMat, prevX, prevY, rank)?.first ?: Point2f.DEFAULT
+    }
+
+    /**
+     * 返回 (2048 级别图像坐标, 命中图层 scale)；匹配失败返回 null。
+     * 供地图遮罩按命中图层比例计算小地图视口尺寸。
+     */
+    fun getMiniMapMatch(miniMapMat: Mat, prevX: Float, prevY: Float, rank: Int): Pair<Point2f, Float?>? {
         if (prevX <= 0 || prevY <= 0) {
-            return getMiniMapPosition(miniMapMat)
+            val pos = getMiniMapPosition(miniMapMat)
+            return if (pos.x == 0f && pos.y == 0f) null else pos to prevSuccessResult.layer?.scale
         }
         val curResult = MatchResult()
         val (miniMap, mask) = miniMapPreprocessor.getMiniMapAndMask(miniMapMat)
         try {
             val pos = convertImageCoordinatesToGenshinMapCoordinates(Point2f(prevX, prevY))!!
             localMatch(miniMap, mask, pos, curResult)
-            return updateResult(curResult, rank)
+            val matched = updateResult(curResult, rank)
+            return if (matched.x == 0f && matched.y == 0f) null else matched to prevSuccessResult.layer?.scale
         } finally {
             miniMap.release()
             mask.release()

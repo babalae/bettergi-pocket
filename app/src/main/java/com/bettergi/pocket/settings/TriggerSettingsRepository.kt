@@ -45,6 +45,14 @@ class TriggerSettingsRepository(context: Context) {
         update { it.copy(autoLaunchGenshinEnabled = enabled) }
     }
 
+    fun setMapMaskEnabled(enabled: Boolean) {
+        update { it.copy(mapMaskEnabled = enabled) }
+    }
+
+    fun setMiniMapMaskEnabled(enabled: Boolean) {
+        update { it.copy(miniMapMaskEnabled = enabled) }
+    }
+
     private fun update(transform: (TriggerSettings) -> TriggerSettings) {
         val newValue: TriggerSettings
         synchronized(lock) {
@@ -59,6 +67,8 @@ class TriggerSettingsRepository(context: Context) {
                 .putBoolean(KEY_AUTO_SKIP, updated.autoSkipEnabled)
                 .putBoolean(KEY_QUICK_SKIP, updated.quickSkipDialogueEnabled)
                 .putBoolean(KEY_AUTO_LAUNCH_GENSHIN, updated.autoLaunchGenshinEnabled)
+                .putBoolean(KEY_MAP_MASK, updated.mapMaskEnabled)
+                .putBoolean(KEY_MINI_MAP_MASK, updated.miniMapMaskEnabled)
                 .apply()
         }
         listeners.forEach { listener ->
@@ -72,6 +82,8 @@ class TriggerSettingsRepository(context: Context) {
         autoSkipEnabled = prefs.getBoolean(KEY_AUTO_SKIP, false),
         quickSkipDialogueEnabled = prefs.getBoolean(KEY_QUICK_SKIP, true),
         autoLaunchGenshinEnabled = prefs.getBoolean(KEY_AUTO_LAUNCH_GENSHIN, false),
+        mapMaskEnabled = prefs.getBoolean(KEY_MAP_MASK, false),
+        miniMapMaskEnabled = prefs.getBoolean(KEY_MINI_MAP_MASK, false),
     )
 
     private companion object {
@@ -81,5 +93,7 @@ class TriggerSettingsRepository(context: Context) {
         const val KEY_AUTO_SKIP = "autoSkipEnabled"
         const val KEY_QUICK_SKIP = "quickSkipDialogueEnabled"
         const val KEY_AUTO_LAUNCH_GENSHIN = "autoLaunchGenshinEnabled"
+        const val KEY_MAP_MASK = "mapMaskEnabled"
+        const val KEY_MINI_MAP_MASK = "miniMapMaskEnabled"
     }
 }

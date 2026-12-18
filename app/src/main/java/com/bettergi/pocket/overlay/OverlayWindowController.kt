@@ -17,6 +17,7 @@ import android.util.Log
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
@@ -53,6 +54,7 @@ import com.bettergi.pocket.genshin.GenshinLaunchResult
 import com.bettergi.pocket.genshin.GenshinLauncher
 import com.bettergi.pocket.input.AccessibilityServiceHealth
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.mapmask.MultiTapDetector
 import com.bettergi.pocket.settings.TriggerSettings
 import com.bettergi.pocket.settings.TriggerSettingsRepository
 import java.text.SimpleDateFormat
@@ -129,6 +131,13 @@ class OverlayWindowController(
     var onPathingStart: (() -> Boolean)? = null
     var onPathingOpen: (() -> Unit)? = null
     var onPathingStop: (() -> Unit)? = null
+    var onMapMaskPickerOpen: (() -> Unit)? = null
+    var onMapMaskDebugLogToggle: (() -> Boolean)? = null
+    private val debugTapDetector = MultiTapDetector()
+    private var rowMapMask: View? = null
+    private var switchMapMask: SwitchCompat? = null
+    private var miniMapMaskChip: TextView? = null
+    private var mapMaskPickerChip: TextView? = null
     private var pathingStart: ImageButton? = null
     private var routeRunning = false
     private var readoutRunning = false
@@ -183,6 +192,8 @@ class OverlayWindowController(
             quickSkipChip?.isSelected = settings.quickSkipDialogueEnabled
             switchAutoPick?.isChecked = settings.autoPickEnabled
             autoLaunchChip?.isSelected = settings.autoLaunchGenshinEnabled
+            switchMapMask?.isChecked = settings.mapMaskEnabled
+            miniMapMaskChip?.isSelected = settings.miniMapMaskEnabled
             applyFeatureEnabled(settings)
             refreshLaunchHint()
             refreshStatus()
@@ -224,6 +235,10 @@ class OverlayWindowController(
         pathingRow = root.findViewById(R.id.overlay_row_pathing)
         pathingStatus = root.findViewById<TextView>(R.id.overlay_pathing_status).apply { text = pathingSummary }
         pathingStart = root.findViewById(R.id.overlay_pathing_start)
+        rowMapMask = root.findViewById(R.id.overlay_row_map_mask)
+        switchMapMask = root.findViewById(R.id.overlay_switch_map_mask)
+        miniMapMaskChip = root.findViewById(R.id.overlay_minimap_mask_chip)
+        mapMaskPickerChip = root.findViewById(R.id.overlay_map_mask_picker_chip)
         if (!BuildConfig.PATHING_ENABLED || Build.VERSION.SDK_INT < Build.VERSION_CODES.O)
             root.findViewById<View>(R.id.overlay_group_pathing).visibility = View.GONE
         val lp = WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -234,8 +249,11 @@ class OverlayWindowController(
             if (Build.VERSION.SDK_INT >= 30) setFitInsetsTypes(0)
             if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
-        setupDragAndClick(bubbleView!!, lp) { setExpanded(true) }
-        setupDrag(root.findViewById(R.id.overlay_header), lp, snapOnRelease = false)
+        setupDragAndClick(bubbleView!!, lp) {
+            recordDebugTap()
+            setExpanded(true)
+        }
+        setupDrag(root.findViewById(R.id.overlay_header), lp, snapOnRelease = false) { recordDebugTap() }
         root.findViewById<View>(R.id.overlay_collapse).setOnClickListener { setExpanded(false) }
         root.setOnTouchListener { _, event -> if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) { collapseOnOutsideTouch(); true } else false }
         logToggleButton?.setOnClickListener { setLogWindowVisible(!logWindowVisible) }
@@ -275,6 +293,32 @@ class OverlayWindowController(
             if (!config.screenShareEnabled) hintNeedShare() else settingsRepository.setQuickSkipDialogueEnabled(!config.quickSkipDialogueEnabled)
         }
         autoLaunchChip?.setOnClickListener { settingsRepository.setAutoLaunchGenshinEnabled(!settingsRepository.get().autoLaunchGenshinEnabled) }
+        switchMapMask?.setOnCheckedChangeListener { _, checked ->
+            if (!updatingUi) {
+                if (!settingsRepository.get().screenShareEnabled) {
+                    hintNeedShare()
+                    updatingUi = true
+                    switchMapMask?.isChecked = settingsRepository.get().mapMaskEnabled
+                    updatingUi = false
+                } else {
+                    settingsRepository.setMapMaskEnabled(checked)
+                }
+            }
+        }
+        rowMapMask?.setOnClickListener {
+            if (!settingsRepository.get().screenShareEnabled) hintNeedShare() else switchMapMask?.toggle()
+        }
+        miniMapMaskChip?.setOnClickListener {
+            val config = settingsRepository.get()
+            if (!config.screenShareEnabled) hintNeedShare()
+            else settingsRepository.setMiniMapMaskEnabled(!config.miniMapMaskEnabled)
+        }
+        mapMaskPickerChip?.setOnClickListener {
+            setExpanded(false)
+            onMapMaskPickerOpen?.invoke()
+        }
+        TooltipCompat.setTooltipText(miniMapMaskChip!!, "小地图遮罩：在主界面小地图上叠加标点")
+        TooltipCompat.setTooltipText(mapMaskPickerChip!!, "选择地图遮罩显示的标点")
         switchAutoPick?.setOnCheckedChangeListener { _, checked -> if (!updatingUi) {
             settingsRepository.setAutoPickEnabled(checked); BaiduAnalytics.event("auto_pick_toggle", checked.toString())
             if (checked) InputAccessibilityService.ensureEnabled(themedContext, "请开启无障碍权限，才能模拟点击拾取")
@@ -420,6 +464,7 @@ class OverlayWindowController(
         expanded = false
         pendingCollapseOnOutside = false
         talkingUntilMs = 0L
+        debugTapDetector.reset()
         hideLogWindow()
         val view = rootView ?: return
         settingsRepository.removeListener(settingsListener)
@@ -447,6 +492,10 @@ class OverlayWindowController(
         pathingRow = null
         pathingStatus = null
         pathingStart = null
+        rowMapMask = null
+        switchMapMask = null
+        miniMapMaskChip = null
+        mapMaskPickerChip = null
     }
 
     private fun collapseOnOutsideTouch() {
@@ -612,6 +661,16 @@ class OverlayWindowController(
         autoLaunchChip?.apply {
             setTextColor(ContextCompat.getColor(themedContext, if (settings.autoLaunchGenshinEnabled) R.color.pocket_primary else R.color.pocket_text_secondary))
             setBackgroundResource(if (settings.autoLaunchGenshinEnabled) R.drawable.bg_pocket_chip else R.drawable.bg_pocket_group)
+        }
+        switchMapMask?.alpha = if (shareOn) 1f else .38f
+        miniMapMaskChip?.apply {
+            alpha = if (shareOn) 1f else .38f
+            setTextColor(ContextCompat.getColor(themedContext, if (settings.miniMapMaskEnabled) R.color.pocket_primary else R.color.pocket_text_secondary))
+            setBackgroundResource(if (settings.miniMapMaskEnabled) R.drawable.bg_pocket_chip else R.drawable.bg_pocket_group)
+        }
+        mapMaskPickerChip?.apply {
+            setTextColor(ContextCompat.getColor(themedContext, R.color.pocket_primary))
+            setBackgroundResource(R.drawable.bg_pocket_chip)
         }
         if (shareOn) rootView?.findViewById<View>(R.id.overlay_auto_skip_hint)?.visibility = View.GONE
     }
@@ -1021,20 +1080,31 @@ class OverlayWindowController(
         prefs.edit().putInt(KEY_LOG_X, lp.x).putInt(KEY_LOG_Y, lp.y).apply()
     }
 
+    private fun recordDebugTap() {
+        if (!debugTapDetector.onTap(SystemClock.elapsedRealtime())) return
+        val enabled = onMapMaskDebugLogToggle?.invoke() ?: return
+        if (enabled) {
+            expandStatusBar()
+        }
+    }
+
     private fun setupDrag(
         dragHandle: View,
         lp: WindowManager.LayoutParams,
         snapOnRelease: Boolean,
+        onClick: (() -> Unit)? = null,
     ) {
         var startX = 0
         var startY = 0
         var touchX = 0f
         var touchY = 0f
+        var moved = false
 
-        dragHandle.setOnTouchListener { _, event ->
+        dragHandle.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
+                    moved = false
                     startX = lp.x
                     startY = lp.y
                     touchX = event.rawX
@@ -1042,15 +1112,36 @@ class OverlayWindowController(
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    lp.x = startX + (event.rawX - touchX).toInt()
-                    lp.y = startY + (event.rawY - touchY).toInt()
-                    clampToScreen(lp)
+                    val dx = (event.rawX - touchX).toInt()
+                    val dy = (event.rawY - touchY).toInt()
+                    if (!moved && (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop)) {
+                        moved = true
+                    }
+                    if (moved) {
+                        lp.x = startX + dx
+                        lp.y = startY + dy
+                        clampToScreen(lp)
+                    }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    persistPosition(lp)
-                    if (snapOnRelease && !expanded) {
-                        snapToEdge(lp, animate = true)
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        v.performClick()
+                        onClick?.invoke()
+                    } else {
+                        persistPosition(lp)
+                        if (snapOnRelease && !expanded) {
+                            snapToEdge(lp, animate = true)
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (moved) {
+                        persistPosition(lp)
+                        if (snapOnRelease && !expanded) {
+                            snapToEdge(lp, animate = true)
+                        }
                     }
                     true
                 }
