@@ -439,27 +439,77 @@ class MapMaskOverlayController(
             setPadding(dp(10), dp(8), dp(10), dp(10))
         }
         val header = OverlayUi.row(c)
-        val hint = if (longPress) "选择要隐藏/显示的重叠点位" else "选择要查看的重叠点位"
-        header.addView(OverlayUi.text(c, hint, 13f, R.color.pocket_text, bold = true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val titleView = OverlayUi.text(c, "", 13f, R.color.pocket_text, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        header.addView(titleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(OverlayUi.iconButton(c, R.drawable.ic_ui_close, "关闭") { dismissDisambiguation() })
         root.addView(header)
+
+        val rowRefreshers = ArrayList<() -> Unit>(hits.size)
+        fun refreshHeaderAndRows() {
+            val visibleCount = hits.count { !it.isHidden }
+            val prefix = if (longPress) "管理重叠点位" else "重叠点位"
+            titleView.text = "$prefix ($visibleCount/${hits.size})"
+            rowRefreshers.forEach { it() }
+        }
+
+        val batchRow = OverlayUi.row(c).apply {
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        val hideAllBtn = OverlayUi.button(c, "全隐本组") {
+            setPointsHidden(hits, true)
+            refreshHeaderAndRows()
+        }
+        val showAllBtn = OverlayUi.button(c, "全显本组") {
+            setPointsHidden(hits, false)
+            refreshHeaderAndRows()
+        }
+        batchRow.addView(hideAllBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = root.dp(6)
+        })
+        batchRow.addView(showAllBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(batchRow)
 
         val list = OverlayUi.column(c)
         val labelById = currentLabels.associateBy { it.labelId }
         for (pt in hits) {
             val name = labelById[pt.labelId]?.name?.ifBlank { null } ?: "点位"
-            val suffix = if (pt.isHidden) " · 已隐藏" else ""
-            val row = OverlayUi.text(c, "$name #${pt.id}$suffix", 13f, R.color.pocket_text).apply {
+            val row = OverlayUi.row(c).apply {
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+            val labelView = OverlayUi.text(c, "", 13f, R.color.pocket_text).apply {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(8), dp(10), dp(8), dp(10))
-                setOnClickListener {
+                setPadding(dp(4), dp(6), dp(8), dp(6))
+            }
+            var toggleBtn: TextView? = null
+            fun refreshRow() {
+                val suffix = if (pt.isHidden) " · 已隐藏" else ""
+                labelView.text = "$name #${pt.id}$suffix"
+                labelView.alpha = if (pt.isHidden) 0.55f else 1f
+                toggleBtn?.text = if (pt.isHidden) "显示" else "隐藏"
+            }
+            labelView.setOnClickListener {
+                if (longPress) {
+                    togglePointHidden(pt)
+                    refreshHeaderAndRows()
+                } else {
                     dismissDisambiguation()
-                    if (longPress) togglePointHidden(pt) else showPointInfo(pt)
+                    showPointInfo(pt)
                 }
             }
+            toggleBtn = OverlayUi.button(c, if (pt.isHidden) "显示" else "隐藏") {
+                togglePointHidden(pt)
+                refreshHeaderAndRows()
+            }
+            row.addView(labelView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(toggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            rowRefreshers.add(::refreshRow)
             list.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
+        refreshHeaderAndRows()
         root.addView(ScrollView(c).apply { addView(list) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
@@ -470,8 +520,8 @@ class MapMaskOverlayController(
         val lp = OverlayGeometry.centeredParams(
             windowManager,
             c.resources.displayMetrics.density,
-            280,
-            320,
+            310,
+            360,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
@@ -601,6 +651,24 @@ class MapMaskOverlayController(
         point.isHidden = key in hiddenPointKeys
         saveHiddenKeys()
         infoPopup.syncHiddenState(point)
+        pushPointsToViews()
+    }
+
+    private fun setPointsHidden(targetPoints: Collection<MaskMapPoint>, hidden: Boolean) {
+        if (targetPoints.isEmpty()) return
+        val cfg = maskSettings.get()
+        var changed = false
+        for (pt in targetPoints) {
+            val key = cfg.pointKey(pt.id)
+            val updated = if (hidden) hiddenPointKeys.add(key) else hiddenPointKeys.remove(key)
+            if (updated || pt.isHidden != hidden) {
+                pt.isHidden = hidden
+                changed = true
+            }
+            infoPopup.syncHiddenState(pt)
+        }
+        if (!changed) return
+        saveHiddenKeys()
         pushPointsToViews()
     }
 

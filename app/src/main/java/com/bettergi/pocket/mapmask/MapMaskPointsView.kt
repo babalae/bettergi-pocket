@@ -225,6 +225,13 @@ class BigMapPointsView(
         for (candidate in orderedTopFirst) {
             if (candidate === primary) continue
             val c = centerOf(candidate) ?: continue
+            val tapDx = x - c.first
+            val tapDy = y - c.second
+            val hitByTap = tapDx * tapDx + tapDy * tapDy <= hitRadiusSq
+            if (hitByTap) {
+                result.add(candidate)
+                continue
+            }
             val d = hypot((c.first - primaryCenter.first).toDouble(), (c.second - primaryCenter.second).toDouble())
             if (d >= r * 2.0) continue
             val overlap = if (d <= 1e-6) {
